@@ -69,6 +69,21 @@ The string operator can be
   * "greaterthan" or ">"
   * "lessthan" or "<".
 
+How the two results are compared:
+
+  * int and bool: exactly, in 64 bit.
+  * float (or float and int): ">" and "<" exactly, in double, or in 32 bit float
+    when either side is a 32 bit float value, the same rule as the script
+    operators. **"=" is true when the two differ by less than 0.000001**, an
+    absolute tolerance, not the exact compare of the script ``==`` (or of
+    ``=``/``==`` in :doc:`Expr <expr>`, exact in 32 bit float). Near the
+    tolerance "=" and "<" (or ">") can both be true. A small average counts as 0:
+    ``"AverageLuma", "=", "0"`` is true on a 1920x1080 frame with one pixel of
+    value 1 (1/2073600 = 0.00000048). For an exact test write the compare in
+    *expression1* (``"AverageLuma == 0"``, operator ``"="``, *expression2*
+    ``"true"``), or use ``"<"`` with your own limit.
+  * string: case sensitive (the script ``==`` ignores case).
+
 Examples
 ~~~~~~~~
 
@@ -898,6 +913,11 @@ Changelog
 +----------------+------------------------------------------------------------+
 | Version        | Changes                                                    |
 +================+============================================================+
+| Avisynth 3.7.7 | Fix: ConditionalFilter with a source1 shorter than source2:|
+|                | a "false" frame past the end of source1 was source2's frame|
+|                | at source1's last frame number, now source2's own frame    |
+|                | (as with show=true).                                       |
++----------------+------------------------------------------------------------+
 | Avisynth 3.7.6 | Average*, *Difference*, PlaneMinMaxStats: 64 bit double    |
 |                | results (were 32 bit float). Min, max of 32 bit float      |
 |                | clips stay 32 bit float pixel values.                      |
@@ -922,4 +942,4 @@ Changelog
 | AviSynth 2.6.0 | Number of expressions changed from 16 to nearly unlimited. |
 +----------------+------------------------------------------------------------+
 
-$Date: 2026-10-19 18:00:00 $
+$Date: 2026-10-29 $

@@ -9,6 +9,44 @@ For online documentation check https://avisynthplus.readthedocs.io/en/latest/
 Actual:
 https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/changelist377.html
 
+20261130 3.7.6.r5088 (pre 3.7.7)
+--------------------------------
+TL;DR, the most important changes since r5024 (details below):
+- Expr, new JIT code generators:
+  - aarch64 (Linux, Windows on ARM64; macOS untested): NEON JIT instead of the C interpreter, for everything
+    the x86 JIT handles; 4-9x faster for simple expressions, 12-35x for relative pixel kernels (Raspberry Pi 5).
+    The math functions give exactly the x86 AVX2 results. Details: "Expr, aarch64" below.
+  - x64 AVX-512 CPUs: AVX-512 (zmm) JIT code, 16 pixels per register: 1.6-2.3x faster (memory bound float: equal).
+- Audio filters no longer serialize Prefetch (MT_NICE_FILTER with a GetAudio lock instead of MT_SERIALIZED):
+  ResampleAudio, Normalize, GetChannel, ConvertToMono, MergeChannels, MixAudio, EnsureVBRMP3Sync (regression of
+  3.7.3), about 5.5x quicker after a Prefetch(8) video chain; the same for SSRC, SuperEQ, TimeStretch (4-6x),
+  ChangeFPS (up to 6x) and WriteFile/Compare (about 4x). SSRC, SuperEQ and TimeStretch keep a 4 second output
+  history: a second reader (an audio visualizer under Prefetch) gets the same samples without a restart (SuperEQ
+  80.5 s -> 12.7 s).
+  Srestore and other stateful runtime scripts: put Prefetch before them, see below.
+- Audio correctness:
+  - SSRC no longer leaks memory on seeking, and after a seek its audio is the same as a sequential read (it was
+    shifted by up to one input sample); no uninitialized reads (existed since 2003).
+  - SuperEQ after a seek, and SuperEQ and TimeStretch with two readers: the audio is bit-identical to a sequential
+    read (SuperEQ restarted on every request after the first seek, since 2003; TimeStretch differed in 94% of the
+    bytes with two readers).
+  - Loop, SelectRangeEvery: the audio follows the video when a frame is not a whole number of samples (29.97 fps
+    at 48000 Hz) and no longer depends on how it is requested; Dissolve with overlap 0: the last sample of the
+    first clip. ResampleAudio: undefined behaviour (overlapping memcpy) removed.
+  - Crash or wrong samples with two threads reading audio (an audio visualizer under Prefetch and the host): the
+    audio cache (since 3.7.3) and ConvertAudioToFloat and the other sample type conversions (since AviSynth+ MT).
+- Frame cache and Prefetch: two filters reading the same clip a few frames apart are cached again, e.g. a
+  ScriptClip switching between a TDecimate and a ChangeFPS branch of one source (regression of 3.7.6, r5024 still
+  slow after a few switches); Prefetch right after such a source prefetches again (r5024: 8x slower than 3.7.6).
+  Details: "Frame cache sizing", "Prefetch" and the bugfixes below.
+- Subtitle, Text and other in-place filters on 4:2:0/4:2:2/4:1:1 no longer copy the whole frame on every frame
+  (regression of 3.7.6): a cache that is never hit shrinks to 0. Three Subtitles on 1080p YV12: 3.7.5 0.27 ms,
+  3.7.6 0.79 ms, r5024 1.0 ms, now 0.30 ms per frame. Subtitle prepares its chroma mask rows once.
+- DeleteFrame with a repeated frame number deletes all the listed frames; DeleteFrame, DuplicateFrame: a frame
+  number outside the clip is ignored (it deleted/duplicated the last or first frame).
+- Expr, C path (aarch64 before the NEON JIT, optSSE2=false, asin/acos/atan): "pow 3" at the deepest point of an
+  expression wrote past the evaluation stack (crash or memory corruption), existed since 2017.
+
 20261123 3.7.6.r5024 (pre 3.7.7)
 --------------------------------
 TL;DR, the most important changes since 3.7.6 (details below):
@@ -31,6 +69,65 @@ TL;DR, the most important changes since 3.7.6 (details below):
   installer installs its VC++ redistributable now (it never did); no DevIL.dll in the system folder any more.
 
 Additions, changes:
+- Expr, x64, AVX-512 (F, CD, BW, DQ, VL: SetMaxCPU level avx512base): the JIT code uses zmm registers, 16 pixels per
+  register (1 or 2 registers per stack element as the AVX2 single/dual mode), 32 vector registers. The AVX2
+  generator is generic in the register width. Comparisons, logic operators, ?:, sgn and the masks in exp, log,
+  pow, tan, atan2 and % use opmask registers directly (compare into k, zero-masked 1.0, masked add, vblendmps:
+  shorter code, same results); 8 and 16 bit pixels are loaded with vpmovzxbd/vpmovzxwd and stored with the
+  saturating vpmovusdb/vpmovusdw, the last group of a row is masked with an opmask. SetMaxCPU("avx2") gives the AVX2
+  code. Output identical to the AVX2 code (JIT test corpus, 3183 cases, all modes).
+  i7-11700, 1920x1080, ms per frame, AVX2 -> AVX-512:
+    17 live values (x 1 + x 2 + ... x 17 + + ...)   Y8 5.3 -> 2.3    Y32 2.65 -> 1.65
+    sin, cos, pow, log                              Y8 8.1 -> 4.65   Y32 7.1 -> 4.5
+    x y + 2 /                                       Y8 0.72 -> 0.45  Y32 1.61 -> 1.69 (memory bound, within noise)
+    medium (mul, add, abs, max, min, div)           Y8 1.62 -> 1.0   Y32 1.60 -> 1.66 (within noise)
+  Opmask use vs vector masks (zmm, same machine, ms per frame): compares/and/or/?: Y8 0.90 -> 0.63,
+  xor/not 1.30 -> 0.91, sgn 0.73 -> 0.57, atan2 1.16 -> 1.06, pow/exp/log/tan 5.22 -> 4.99; Y32 memory bound,
+  within noise; Dogway's ex_edge("kirsch") Y8/Y16 -14..-18%.
+  Real filters, Dogway's ExTools (ms per frame, AVX2 -> AVX-512 with opmasks): ex_median 2.8 -> 1.2-1.4 (2.0-2.4x),
+  ex_boxblur(2), ex_expand(2), ex_smooth() 1.6-2.0 -> 1.0-1.2 for Y8/Y16 (1.55-1.7x), Y32 1.1-1.25x,
+  ex_edge sobel/kirsch 1.35-1.55x, ex_bilateral 14 -> 10 (1.35-1.45x). Relative pixels (5x5 box, 3x3 Sobel) in
+  every border mode (:c :m :r :k :w): 1.25-1.75x, the modes within a few % of each other.
+  jitasm: EVEX encoding (xmm/ymm/zmm 0..31, opmask registers k0..k7, {k}{z} masking), zmm register allocation and
+  32 vector registers; checked against ml64 (helper/expr_jit_check/evex_test, 4023 instruction forms).
+- Expr, aarch64 (Linux, Windows on ARM64; macOS untested): NEON JIT, generated by an own A64 instruction emitter
+  (no external code generator library; encodings from Arm's A64 ISA XML, every instruction form checked byte for
+  byte against the llvm-mingw and GNU assemblers: helper/expr_jit_check/a64enc_test). Executable memory is written, then switched to
+  read+execute (W^X), the page size is taken from the system (the Raspberry Pi 5 kernel uses 16 KB pages).
+  macOS (Apple silicon): a MAP_JIT region, writing switched per thread with pthread_jit_write_protect_np; a host
+  under the hardened runtime needs the allow-jit entitlement, else the C path is used. Not tested yet.
+  Everything the x86 JIT does: every input and output format (8-16 bit, float, mixed inputs, other output format,
+  scale_inputs, clamp_float), arithmetic, compares, logic, ?:, clip, sgn, rounding, variables, frame properties,
+  sx/sy, frameno/time/width/height, relative pixels in every border mode at any offset (no C fallback for far
+  mirror/wrap offsets), the LUT mode, exp, log, pow, sin, cos, tan, atan2 and %. Two 128 bit registers (8 pixels)
+  per stack element, one with optSingleMode=true, or automatically when an expression needs more than the 32
+  registers; asin, acos, atan and the half float formats stay on the C path, as on x86. optSSE2=false or
+  SetMaxCPU("none") gives the C code.
+  Output: the same as the aarch64 C code for everything but the math functions; exp, log, pow, sin, cos, tan, atan2
+  and % give exactly the bits of the x86 AVX2 JIT (ported instruction by instruction, FMA only where x86 uses it),
+  also for NaN, infinity and zero. Checked on the Raspberry Pi 5 (GCC 14, Clang 19): 34166 comparisons with the C
+  path (math within 3.3e-5 of libm), 1196 math case hashes equal to x86 AVX2.
+  Windows on ARM64 (llvm-mingw build, Windows 11 26H2 under QEMU): the same 1196 hashes equal to x86 AVX2, the
+  1686 hashes of all test expressions equal to the Raspberry Pi 5 (but asin, which is C on both, from a different
+  C library), the relative pixel comparisons with C without a difference.
+  Relative pixels: one inside-the-row test per pixel group; an 8/16 bit source row read at several offsets is
+  loaded and converted once per group, the offsets are taken from it with ext (shared source rows).
+  Raspberry Pi 5, 1920x1080, one thread, ms per frame, C -> NEON:
+    x y + 2 / (Y8)                         11.8 -> 3.4
+    compares, ?: (Y8)                      21.5 -> 4.3
+    pow (Y8)                               37.3 -> 21.1
+    sin + cos (Y8)                         66.0 -> 12.6
+    atan2 (Y8)                             62.5 -> 9.8
+    5x5 box, every border mode, Y8         268-335 -> 11.7-12.7
+    5x5 box, every border mode, Y32        244-316 -> 8.6-11.9
+    3x3 Sobel, every border mode, Y8/Y32   142-188 -> 5.4-9.1
+    Dogway's ExTools ex_bilateral          ~990 -> 73-81
+    ex_kirsch, ex_median                   260-383 -> 11.4-18.2
+    ex_boxblur, ex_expand, ex_smooth       108-141 -> 5.6-10.0
+  All 55 scripts of the x86 benchmark set got NEON code on every plane.
+- Expr JIT internals: the single and dual register code paths (SSE2, AVX2) are one lane generic code; the last pixel
+  group of a row is right-aligned (overlapping the previous one) instead of a masked partial group; unaligned input
+  and output access. JIT output identical.
 - Frame properties: _Range is added, the number follows ITU-T H.273, as in VapourSynth: 1 is full, 0 is limited.
   _ColorRange stays reserved and it is its older name with 0 and 1 swapped: the two are one property, the frame holds it
   as _Range. All env->propXXX (C and C++ API) and the script functions map the name, integers are swapped when used as
@@ -69,23 +166,61 @@ Additions, changes:
   dictionary-style array at script load time: min, max, peak, peak_db, peak_sample, rms, rms_db, mean, clipped,
   loose_peak, loose_peak_db; per_channel=true adds "channels", keyed by the channel mask names (FL, FC, LFE...) or
   "0", "1"... Normalize uses the same peak search.
+- SSRC (Shibatch plugin): output history, one GetAudio at a time.
+  SSRC keeps its stream position between calls, so a request that goes back restarted the resampler with a one
+  second preroll. With two readers at different positions, e.g. the host reading the audio while an audio
+  visualizer (UltraVisMT) requests the audio of each frame in GetFrame under Prefetch, every request went back.
+  Without an MT mode SSRC was MT_MULTI_INSTANCE: up to one instance per Prefetch thread, each with its own state.
+  Now SSRC runs one GetAudio at a time (a lock of its own around GetAudio, reported as MT_NICE_FILTER, so the
+  video before SSRC is not serialized under Prefetch) and keeps the last 4 seconds of output (target_rate x 4 sample frames, e.g.
+  1 MB for stereo 32 kHz) in a ring buffer: a request behind the current position, but inside the history, is
+  copied from it, only the part after the current position is resampled. The first second of a new resampler
+  (warm-up) is not stored. Requests further back still restart (on an aligned sample, see the bugfix).
+  DelayAudio-SSRC(32000)-UltraVisMT-Prefetch(8), 1280x720, host reading the audio, 3000 frames:
+    before (MT_MULTI_INSTANCE, restarts):  18.5 s, host audio differs from a sequential read in 22% of bytes
+    MT_SERIALIZED without history:          44.2 s (a restart on every request)
+    now (one GetAudio at a time + history): 13.5 s, host audio bit-identical to a sequential read
+  (measured with MT_SERIALIZED; the own GetAudio lock gives the same time in this test, 74-79 s vs 74-76 s for a
+  full length play.exe run, and the same audio, while the video before SSRC is no longer serialized:
+  1280x720 Expr chain before SSRC, Prefetch(8): 7.0-9.8 -> 1.8 ms per frame; SuperEQ 9.0-10.5 -> 1.8-1.9,
+  TimeStretch 8.6-9.9 -> 1.7-1.8).
+  Sequential output is unchanged.
+- SuperEQ (Shibatch plugin): the same output history (4 seconds) and GetAudio lock as SSRC, shared code in
+  plugins/common/audio_history.h. Requests are split into one-second pieces (int sample counts), an error in the
+  source audio makes it restart on the next request. Same test as for SSRC, SuperEQ instead of SSRC, 3000 frames:
+    before: 80.5 s (a restart on nearly every request), host audio differs in 75% of the bytes
+    now:    12.7 s, host audio bit-identical to a sequential read
+- TimeStretch: the same output history (4 seconds) and GetAudio lock as SSRC; requests are split into pieces of 8192
+  samples (int sample counts), an error in the source audio makes it restart on the next request. A restart
+  (seek) is still not sample-exact, as before (SoundTouch starts over from an approximate input position).
+  Same test with TimeStretch(tempo=110) instead of SSRC, 3000 frames:
+    before: 14.3 s, host audio differs from a sequential read in 94% of the bytes (a restart on nearly every
+            request, and every restart starts SoundTouch over)
+    now:    13.0 s, host audio bit-identical to a sequential read
 - Frame cache sizing (LruCache.h), new algorithm. Every cache starts empty and sizes itself:
   - Evicted frame numbers are remembered in a ghost list (hashed, max(1024, 4 x capacity) entries) with how many
     times each was evicted.
   - A request for a frame evicted at least once adds one slot, but at most 32 in a row ("unproven" growth).
   - A request for a frame evicted at least twice proves steady reuse and resets that budget, so a cycle (bookmarks
     visited in turn, a range played again) is cached as a whole.
+  - A hit in a slot added by that unproven growth proves the slot: frames that come back only once, but always at
+    the same short distance, are kept. Example: two filters reading the same source a few frames apart, like
+    TDecimate's read-ahead and a ChangeFPS in another ScriptClip branch.
   - Patterns whose frames come back only once, at a growing distance, stop after 32 slots: stepping back after
-    playing (#379), Bob/Merge mixes (#270).
+    playing (#379), Bob/Merge mixes (#270). Their added slots are never hit.
   - Shrink: over a window of max(64, 4 x capacity) misses the deepest hit position is noted; if all hits came from
-    the front (deepest + 8 < capacity), up to a quarter of the slots is given back.
+    the front (deepest + 8 < capacity), up to a quarter of the slots is given back. A window without any hit
+    shrinks below that slack, down to 0.
+  - The first request for an evicted frame after a shrink restores the size from before the shrink at once and
+    doubles that cache's shrink window (up to 64x). A script alternating between branches every few seconds does
+    not pay the regrowth again at every switch (one recalculation per slot, a backward seek for a source filter).
   - When a cache grows to keep a frame, the caches below it in the same request do not grow for it. They still store
     it at their current size (CACHE_FAST_START, default), or do not store it (SetCacheMode(CACHE_OPTIMAL_SIZE)).
     From 3.6.1 to 3.7.6 CACHE_OPTIMAL_SIZE stopped the storing only after a growth and CACHE_FAST_START let the
     whole chain grow.
   The single per-frame threshold before could not tell these cases apart: "grow on the first re-request of an
   evicted frame" (up to 3.7.5) grew without limit in #270 and #379; "on the second" (3.7.6) left AvsPmod bookmarks
-  uncached.
+  and frames read again once by a second filter uncached.
   Measured with QTGMC(Preset="Fast").Prefetch(8) on a DV clip, AvsPmod access (script + RGB32 display output),
   last cycle (3.7.6 -> 3.7.7, with the Prefetch change below):
     30 bookmarks 100 frames apart, 6 cycles: 138 ms per jump, never cached -> 0 ms from the 3rd cycle, 284 MB
@@ -97,12 +232,17 @@ Additions, changes:
   300 frames backward 25.0 / 50.4 s -> 6.5 / 12.9 s, encoding unchanged.
   (issues #270, #379; doom9 AviSynth+ thread, gispos, 3.7.6 bookmark regression)
 - Prefetch: no frames are prefetched while no steady step is locked, except right after a short jump
-  (0 < |step| <= max(4, prefetch frames)). Before, every request prefetched n+1, n+2.. even after a jump to a
-  random place: work for frames nobody asked for, which kept the threads busy and pushed useful frames out of the
-  caches. Forward reading out of order (steps 1,3,1,3 of SelectEvery(4,0,1), or MT-like arrival) keeps its
-  read-ahead. The same frame requested again (a second output, e.g. AvsPmod's display clip) does not count as a
-  jump. QTGMC: 120 random jumps 18.4 s -> 11.0 s, AvsPmod 10 bookmarks 3.3 s -> 0.5 s; encoding, playing,
-  stepping unchanged.
+  (0 < distance <= max(4, prefetch frames) from one of the last 4 requested frames). Before, every request
+  prefetched n+1, n+2.. even after a jump to a random place: work for frames nobody asked for, which kept the
+  threads busy and pushed useful frames out of the caches. Forward reading out of order (steps 1,3,1,3 of
+  SelectEvery(4,0,1), or MT-like arrival) keeps its read-ahead. The same frame requested again (a second output,
+  e.g. AvsPmod's display clip) does not count as a jump.
+  The distance is measured from the last 4 requests, not only from the previous one, so several readers keep
+  their read-ahead: Prefetch right after a source read by TDecimate and by a ChangeFPS 10 frames behind it sees
+  the steps +11, -10, +11.. (never locked), but each reader moves by +1 from its own previous request.
+  QTGMC: 120 random jumps 18.4 s -> 11.0 s, AvsPmod 10 bookmarks 3.3 s -> 0.5 s; encoding, playing,
+  stepping unchanged. The ScriptClip TDecimate/ChangeFPS script of the bugfix below with Prefetch(4) after the
+  source, 2400 frames: 3.7.6 9.6-10.1 s, now 9.8-12.4 s.
 
 Build environment:
 - Fix: CMake with a single-configuration generator (Ninja, NMake) and MSVC, clang-cl or icx-cl, without
@@ -115,6 +255,49 @@ Build environment:
   has /EHsc, the targets add /EHa. The Visual Studio generator merges both into one project setting and hid it.
   /EHsc is removed from CMAKE_CXX_FLAGS after project() for MSVC-like compilers; all targets (core and plugins) keep
   /EHa only. Found with the CMake build of AVSMeter, which got the same two fixes.
+- Fix: the build failed with a current macOS SDK (MacOSX 27.2, its libc++ includes fewer headers transitively):
+  avs_core/core/cache.cpp called free and realloc (audio cache) without including <cstdlib>, it compiled only
+  because other headers happened to bring it in. Found with a Windows-hosted cross build for macOS arm64
+  (llvm-mingw clang, lld Mach-O, the SDK from Apple's Command Line Tools). Existed since 3.7.3 (audio cache).
+- Fix: macOS, x86_64 build on an Apple silicon Mac (the Intel half of a universal package): the SIMD choice
+  followed the host CPU (CMAKE_SYSTEM_PROCESSOR arm64), so NEON was switched on and the build failed for x86_64.
+  CMAKE_OSX_ARCHITECTURES decides now: x86_64 gives the Intel SIMD code, arm64 the NEON code. A list of more
+  than one architecture (arm64;x86_64) stops with a message: the NEON and the Intel code, with their per-file
+  flags, cannot be compiled in one pass; build each architecture in its own folder and join them with
+  lipo -create. (The 3.7.5 universal package was built in one pass without any SIMD code, both halves C only.)
+  Existed since 3.7.6 (NEON switched on automatically).
+- New: macOS cross build on Windows (docs: contributing/cross_macos.rst): llvm-mingw clang, lld as ld64.lld,
+  Apple's MacOSX.sdk from the Command Line Tools (helpers/extract_macos_sdk.py). Toolchains
+  clang-macos-arm64.cmake / clang-macos-x86_64.cmake (clang-macos.cmake): install prefix /usr/local (compiled in
+  as the system plugin folder), install names "@rpath/" (the Ninja generator on Windows wrote "@rpath\"),
+  install_name_tool = llvm-objcopy under that name.
+  build_release.bat (BUILD_MACOS): arm64 and x86_64 builds with ConvertStacked, Shibatch, TimeStretch (static
+  SoundTouch, makesoundtouch.bat) and ImageSeq (static DevIL chain, makedevil.ps1 -Target macos-arm64 /
+  macos-x86_64), joined into AviSynthPlus_<build>_macOS_10.15+_universal-filesonly.tar.xz, the layout of the
+  official macOS packages (usr/local/lib with the libavisynth links, lib/avisynth, include, pkgconfig).
+  Universal files with helpers/macho_lipo.py (no lipo on Windows; the slices unchanged, their ad hoc
+  signatures valid), the archive with helpers/make_macos_package.py. Compiled and linked only, not run on a
+  Mac yet.
+  The installer AviSynthPlus_<build>_macOS_10.15+_universal.pkg (helpers/make_macos_pkg.py), without Apple's
+  pkgbuild/productbuild, in the structure of the official 3.7.5/3.7.6 installers: a xar product archive
+  (Distribution with the macOS 10.15 check and hostArchitectures arm64,x86_64; welcome, conclusion, license
+  pages) around the component package (PackageInfo, Bom, gzip'd odc cpio Payload to /Library/AviSynth+/<ver>,
+  postinstall copying include, lib, share to /usr/local). The Bom writer was checked against the official
+  installers: for their payloads it gives the same record for every file, symlink and Mach-O file (thin and
+  universal, with the per-slice checksums); differences only from the Mac they were made on (folder sizes
+  with .DS_Store, the path count). Unsigned, like the official ones (signing and notarization need the paid
+  Apple Developer Program).
+- New: make_release.bat (make_release.ps1, the release build) makes the macOS packages too: variants macos-arm64
+  and macos-x86_64, in the default list (they need Apple's SDK and ld64.lld; a clear error otherwise). Stage
+  deps: makedevil.ps1 -Target macos-*, makesoundtouch.bat; build: the clang-macos toolchains; check: only
+  /usr/lib/libSystem.B.dylib and libc++.1.dylib used, install name @rpath/<name>, CPU and minimum macOS (11.0 /
+  10.15), LC_CODE_SIGNATURE on arm64, /usr/local/lib/avisynth in the core; pack:
+  <name>_macOS_10.15+_universal-filesonly.tar.xz (one architecture: _macOS_11.0+_arm64 / _macOS_10.15+_x86_64);
+  installer: <name>_macOS_10.15+_universal.pkg; both in <name>-SHA256SUMS.txt. The Windows packs and
+  installers are made only when Windows variants are built (a macOS-only run needs no Inno Setup).
+- Fix: make_release.bat -Stages a,b / -Variants a,b: powershell -File passed the comma list as one string, so
+  "unknown variant 'a,b'"; the lists are split now. The documented "-Variants x64-v145,arm64" did not work
+  through the .bat before.
 - Fix #531: GCC build with LTO (-flto) failed at link time on x86/x64 Linux:
   "inlining failed in call to 'always_inline' prepare_effective_mask_for_row_float_sse41: target specific
   option mismatch". The force-inlined SSE4.1 function, defined in another source file, was called from a
@@ -179,6 +362,29 @@ Bugfixes, bugs in normal use:
 - Fix: AvsPmod with 10 or more bookmarks on a slow script (QTGMC) recalculated every bookmark on every visit: the
   frame caches did not grow for them since the 3.7.6 change for #270/#379 (grow only for frames evicted twice).
   See the new frame cache sizing above. Regression since 3.7.6.
+- Fix: a script switching between two branches that read the same source a few frames apart played at full speed
+  in one branch and at a crawl (100% CPU) in the other. Example (doom9 AviSynth+ thread, p=2053022):
+    AudioDub(LWLibavVideoSource(source), LWLibavAudioSource(source))
+    global clip1 = TDecimate()
+    global clip2 = ChangeFPS(24000,1001)
+    ScriptClip(clip1, "(int(current_frame / 120) % 2 == 0) ? clip1 : clip2", after_frame=true, local=false)
+  In the clip2 stretches each source frame is read twice: by TDecimate (ScriptClip fetches clip1 first, TDecimate
+  reads ahead) and by ChangeFPS 10-20 frames later. The source cache did not keep frames evicted only once, so
+  every ChangeFPS request decoded again, a backward seek of the source to a keyframe.
+  1080p H.264, 2400 frames, linear playback: 3.7.5 9.4-10.9 s, 3.7.6 218 s (225 ms per frame in the clip2
+  stretches), r5024 162 s (broken from the 3rd switch on), now 8.9 s (3.7.5 10.5 s in the same run).
+  With Prefetch(4) at the end: 3.7.6 23-48 s, now 8.8 s (3.7.5 9.4 s). See the frame cache sizing change above.
+  Regression since 3.7.6.
+- Fix: Subtitle, Text and any other in-place filter (MakeWritable) copied the whole frame on every frame behind a
+  filter that requested frame 0 once more at creation, e.g. a Subtitle on 4:2:0/4:2:2/4:1:1/YUY2 behind another
+  one: Subtitle and Text read the _ChromaLocation property of frame 0 when the script is loaded. That request made
+  the caches in front of them grow to 1 slot, and a cache of up to 8 slots never shrank, even if it was never
+  hit. The slot kept a second reference to every frame, so the next filter could not write into it and had to
+  copy it. A cache without any hit in a shrink window shrinks to 0 now. Plugins reading a frame in their
+  constructor caused the same. 1080p YV12, BlankClip + three Subtitles: 3.7.5 0.27 ms, 3.7.6 0.79 ms,
+  r5024 1.0 ms, now 0.44 ms per frame, 0.30 ms with the Subtitle optimization below (4:4:4 and Y8 were not
+  affected: no chroma placement to read).
+  Regression since 3.7.6.
 - Fix: near the SetMemoryMax limit (MC_NodAndExpandCache), a growing cache took one slot from the least recently
   used cache of the device, but read the size of itself instead of that cache (cache-> instead of old_cache->), and
   set the other cache's limit to that size - 1: it shrank too much, or not at all. Existed since AviSynth+ MT (2014).
@@ -186,6 +392,42 @@ Bugfixes, bugs in normal use:
   file name contains spaces (e.g. TimeStretch 泳装 ű.dll gave the entries 泳装 and ű_TimeStretch). The space is
   written as _ in the listed name now, so every entry stays one token and the pairs stay aligned. The name
   cannot be called from a script anyway. Existed since 3.7.6.
+- Fix: SSRC (Shibatch plugin) leaked memory on every seek: a request that was not the continuation of the previous
+  one (backward, or more than 10 seconds forward) created a new resampler without deleting the old one, together
+  with its FFT tables and buffers, and the leaked ones were not freed when the script was closed either. It shows
+  when two consumers read the same SSRC output at different positions, e.g. an audio visualizer (UltraVisMT) on
+  the video side while VirtualDub2 or AVSMeter -av reads the audio: every frame seeks back, about 1.3 MB per frame,
+  10 GB Working Set after ~8000 frames in the report (LigH, Doom9). Also: the output buffer was compared in bytes
+  instead of samples, so 4x more audio than needed was resampled ahead and moved around; same output, but
+  DelayAudio-SSRC(32000)-UltraVisMT-Prefetch(8) at 1280x720 is about 15% quicker now.
+  Existed since the SSRC rewrite from the foobar2000 sources (classic AviSynth 2.5, December 2003).
+- Fix: SSRC: after a seek the audio was shifted by up to one input sample against a sequential read. The new
+  resampler started at floor(start * source_rate / target_rate) minus one second, but the output position was
+  taken as exact, so the fraction was lost and the filter phase changed. Error after a seek vs the sequential
+  read: -17..-21 dB on music-like test audio (44.1 kHz to 48 and 32 kHz). Now a restart begins on a sample where
+  the input and output grids meet (every target_rate/gcd output = source_rate/gcd input samples, e.g. 160 and
+  147 for 44100 -> 48000), one second before the request, and skips forward to it. Same filter phase as a
+  sequential read: the difference is float rounding only (about -132 dB). Sequential output is unchanged.
+  Existed since the SSRC rewrite (classic AviSynth 2.5, December 2003).
+- Fix: SSRC: the resampler read uninitialized memory: the filter history at the start of the upsampler input
+  buffer (original SSRC used calloc), and the last coefficient row 0 of the polyphase filter in both the upsampler
+  and the downsampler (the zeroing loop started from row 1), plus the last element of a downsampler buffer.
+  With fast=false the output after a seek differed from run to run, once with values up to 1.6e19. All
+  buffers that are read before written are zeroed now; the output is the same on every run.
+  Existed since the SSRC rewrite (classic AviSynth 2.5, December 2003).
+- Fix: SuperEQ (Shibatch plugin): after the first seek it restarted on every following request. The position
+  was advanced by the count of the request (next_sample += count) instead of being set to the end of it, so
+  after a seek no request matched the expected position again: every call rebuilt the filter tables of all
+  channels and started the filter with an empty history. The restart had no preroll either: the first
+  winlen/2 samples (8191-tap filter, about 93 ms at 44.1 kHz) after a seek missed the audio before it.
+  Seek vs sequential read, 100 one-second blocks at random positions: -38 dB when a block was read in one
+  call, -28 dB when read in calls of 0.1 s. Now a restart begins two filter blocks before the request, on the
+  block grid of a sequential read (multiples of 8191 samples from 0), and filters up to it: bit-identical to a
+  sequential read. Sequential output is unchanged.
+  Existed since SuperEQ was added (classic AviSynth 2.5, 2003).
+- Fix: SuperEQ with a settings file of fewer than 18 values: the missing bands had uninitialized gains. They are
+  0 dB now. Also an overlapping memcpy (undefined behaviour) when moving the unused output; that code is gone.
+  Existed since SuperEQ was added.
 - Fix #462 (part 2): autoload of .avsi files with non-ASCII names, e.g. "CleanÁrvíztűrőTükörfúrógép.avsi" or
   "Clean_SC(シーンチェンジフレーム置換).avsi" (report on Doom9). The first #462 fix (3.7.6) made autoload UTF-8, but
   passed the UTF-8 .avsi path to Import without utf8=true, so Import read it as ANSI. On a non-UTF-8 ANSI code page
@@ -316,6 +558,92 @@ Bugfixes, bugs in normal use:
   A ScriptClip calling a user function (also one from an .avsi file) then crashed on the deleted function body
   (access violation or "abort() has been called"). Now the AtExit functions run after the variables are cleared and
   the worker threads have ended.
+- Fix: Loop on a clip with video and audio, when a frame is not a whole number of samples (48000 Hz at 29.97 fps is
+  1601.6 samples per frame, 44100 Hz at 24 fps 1837.5): every pass took the audio length of the looped frames
+  rounded down, so the audio slipped against the video in each pass, and the clip came out short. The samples after
+  the loop also depended on how the audio was requested: a request reaching past the last pass read on from where
+  it was, a request starting after it read from the loop end. Pass k now starts at the audio sample of its first
+  frame (start + k * frames), the audio stays within one sample of the video, and the output is the same for any
+  request size. Loop(1000, 2, 2) at 29.97 fps, 48000 Hz: the audio ran 0.6 sample early per pass, 600 samples
+  (12.5 ms) at the loop end, the clip 599 samples short, and 5000 of 10000 samples read after the loop differed
+  between one request and requests of 1000. Loop() (endless): the audio was one frame longer than the video.
+  Existed since classic AviSynth.
+- Fix: SelectRangeEvery audio (audio=true, the default). A request starting inside a frame, as encoders read in
+  blocks that are not frame aligned, took its first piece too long by that offset: up to one frame of audio from the
+  skipped frames was played at the start of the next range, and the rest of that request was shifted by the offset.
+  When length frames are not a whole number of samples (SelectRangeEvery(10, 3) at 29.97 fps, 48000 Hz: 4804.8),
+  each range was rounded down, and the audio drifted 0.8 sample per range against the video, even in one request.
+  Now an output sample keeps its distance from the start of its range: range k starts at the sample of output
+  frame k * length and reads from the sample of input frame offset + k * every; samples before 0 are silent.
+  Test with a source whose sample value is its index, 20 s, every output sample checked against that mapping:
+    SelectRangeEvery(10, 3) 25 fps, read in blocks of 1000:       24000 of 288000 samples wrong -> 0
+    SelectRangeEvery(7, 2, 5) 25 fps, blocks of 4096:            126976 of 272640 wrong -> 0
+    SelectRangeEvery(10, 3) 29.97 fps, one request:              278680 of 288288 wrong (drift) -> 0
+  With frames of whole samples, read in one request, the output is unchanged.
+  Existed since AviSynth 2.5.5 (audio parameter); 3.7.1 fixed the step to the next range (issue #232), these two
+  remained.
+- Fix: ConditionalFilter with source1 shorter than source2 (the output is as long as the longer one): when the
+  condition was false on a frame past the end of source1, the frame number for source2 was clamped to the length
+  of source1, so source2 froze on that frame. E.g. a 10 frame source1, a 20 frame source2, condition false from
+  frame 5 on: frames 10-19 were all source2 frame 9. Now source2's own frame, as with show=true, which used the right
+  length already. Same length sources (the usual case) are not affected.
+  Existed since classic AviSynth (2.5, when the output length became that of the longer source).
+- Fix: DeleteFrame with a frame number given more than once, followed by a smaller number, kept a frame:
+  DeleteFrame(5, 5, 5, 1) deleted only frame 1 (9 of 10 frames left, now 8). Frame numbers are those of the source
+  clip; a frame given more than once is deleted once. DeleteFrame(3, 3, 1) and lists without repeats were right.
+  Existed since 2.5.8 (more than one frame number).
+- Fix: DeleteFrame and DuplicateFrame with a frame number outside the clip changed the clip anyway: a number past
+  the end deleted (duplicated) the last frame, a negative one frame 0, e.g. DeleteFrame(1000) on 100 frames gave 99.
+  Such numbers are ignored now, so a generated frame list running past the end deletes nothing by mistake.
+  Existed since classic AviSynth.
+- Fix: ChangeFPS under Prefetch ran the whole chain before it on one thread at a time: it was registered
+  MT_SERIALIZED (for its linear=true read-ahead state), and the serializing lock is held while ChangeFPS asks
+  its child for the frame. A Prefetch(8) script with a ChangeFPS anywhere after the heavy filters was as slow as
+  without Prefetch. ChangeFPS is MT_NICE_FILTER now; with linear=true it reads ahead only the frames no output
+  frame maps to (the dropped ones), so threads do not wait for each other's frames. Played in order on one thread
+  the child sees the same requests as before (checked at 1/2, 1/3, 24/30, 1 and 2 times the frame rate).
+  1280x720 Expr chain, Prefetch(8), 16 threads, ms per frame:
+                                       before   now   (same chain without ChangeFPS: 1.8)
+    ChangeFPS(same rate)                10.0    1.7
+    ChangeFPS(same rate, linear=false)   9.9    1.7
+    ChangeFPS(2x)                        3.9    1.6
+    ChangeFPS(1/2)                      18.0    2.7
+  Scripts with ChangeFPS in them: Srestore, FrameRateConverter, Mrestore, FixBlendIVTC, NTSC_tools, ASTDR,
+  SoftSharpen.
+  Note: filters keeping runtime state between frames (Srestore, ScriptClip with global variables) need their
+  frames in order, so Prefetch goes before them: QTGMC().Prefetch(8).Srestore(). The ChangeFPS lock did not make
+  QTGMC().Srestore().Prefetch(8) right either: 123-137 of 450 frames differed from the single threaded output
+  (now 144-160), different in each run. QTGMC().Prefetch(8).Srestore() gives the single threaded output, in
+  5.8-7.0 s (PAL Hi8, 450 frames, QTGMC(Preset="Fast"); 16.2 s single threaded).
+  Existed since AviSynth+ MT (2014).
+- Fix: ResampleAudio, Normalize, GetChannel (GetLeftChannel..), ConvertToMono, MergeChannels, MixAudio and
+  EnsureVBRMP3Sync made Prefetch single threaded for the video before them, the same way as ChangeFPS: they were
+  MT_SERIALIZED for their audio buffers and state, and that lock is held around GetFrame too, although their video
+  is a plain pass-through. E.g. AudioDub(...).QTGMC().ResampleAudio(48000).Prefetch(8) ran QTGMC one thread at a
+  time. They are MT_NICE_FILTER now with a lock of their own around GetAudio only: one instance, one audio request
+  at a time as before (EnsureVBRMP3Sync still reads linearly), video frames pass without waiting.
+  Audio and video identical to the old build, single threaded and with Prefetch(8) (frame and its audio requested
+  in turn, as an encoder does; also with Histogram("audiolevels") requesting the audio in GetFrame on the Prefetch
+  threads). 1280x720 Expr chain, Prefetch(8), video only, ms per frame, 2 runs (without them: 1.7):
+    ResampleAudio(48000)  8.8-10.8 -> 1.7-1.8    Normalize()         9.3-9.7  -> 1.7
+    GetChannel(2,1)       9.1      -> 1.7        ConvertToMono()     8.9-10.3 -> 1.8-2.0
+    MergeChannels(..)    14.1      -> 2.0        MixAudio(..)        9.2-11.2 -> 1.8-2.4
+    EnsureVBRMP3Sync()   10.6-11.4 -> 1.9
+  Regression since 3.7.3 (these filters were declared MT_SERIALIZED there).
+- Fix: WriteFile, WriteFileIf, WriteFileStart, WriteFileEnd and Compare made Prefetch single threaded for the video
+  before them, the same way: MT_SERIALIZED for their expression list, log file, running totals and graph. Now
+  MT_NICE_FILTER with a lock of their own from the evaluation (WriteFile) or the running totals (Compare) on; the
+  frames and Compare's per-frame differences are made unlocked. Under Prefetch neither the old (MT_SERIALIZED)
+  nor the new version gives frames out of order: the video is identical to a single threaded run. Only the order
+  of the log lines follows which thread gets there first, as before (1280x720 Expr chain, Prefetch(8), 300 frames:
+  the frame number went back 54 times in the WriteFile log, 47 times in the Compare log, with the old build); the
+  lines themselves are the same.
+  1280x720 Expr chain, Prefetch(8), ms per frame (without them: 1.5-1.8):
+    WriteFile("..", "current_frame")                    7.0-7.4 -> 1.8
+    WriteFile("..", "current_frame", "AverageLuma()")   6.6-7.4 -> 1.8
+    Compare(c, c.Invert(), "", "log.txt")               6.2-7.4 -> 1.8-1.9
+    Compare(c, c.Invert(), show_graph=true)            11.0     -> 5.5 (drawing the text stays locked)
+  Existed since 3.6.0 (WriteFile), 3.4.0 (Compare).
 
 Bugfixes, accuracy: rounding, limited range levels:
   Output changes by a rounding step; the values now match ConvertBits and the other paths.
@@ -374,6 +702,9 @@ Bugfixes, same output on every CPU, OS and compiler:
   strictly as in the formula of the Tone documentation. The difference was about 1e-12 at 440 Hz, inaudible,
   but it made the output depend on the read pattern. The output is now deterministic for tests.
   Existed since 2.5.4.
+- Fix: Dissolve with overlap 0 (also FadeOut0(0), FadeIn0(0)..): the last audio sample of the first clip was taken
+  from the second clip (its sample -1, silence for most sources) when a request covered the switchover, and from the first
+  clip otherwise. Now it is always from the first clip. Existed since classic AviSynth.
 - Fix: Expr: pow with a negative base, x86 JIT: it gave 2.4e38 on any power which was not a constant 2, 3 or 4. Now it follows
   IEEE 754 as the C paths do: an integer power has a real result (-2 ^ 3 is -8), a fractional power is NaN. Also
   0 ^ 0.25 was 3.3e-10, now 0. Results of a positive base are not changed.
@@ -401,6 +732,33 @@ Bugfixes, same output on every CPU, OS and compiler:
 Bugfixes, crash or hang on unusual parameters or input:
   Most of them found by AddressSanitizer (ASan) builds: memory access outside the frame or the buffer, division by zero, endless
   loop. Most need an unusual parameter or input.
+- Fix: SSRC: the sample counts were int: a request of more than 2^31 samples (count x channels, e.g. 1.5 hours of
+  8 channel 48 kHz audio in one call) overflowed (UB). GetAudio splits a request into pieces of one second now;
+  the pieces continue each other, so nothing is computed twice. Also: when the source audio threw an error in the
+  middle of a request, the resampler was half fed but the position was not updated, so a retry at the same
+  position gave misaligned audio. Now an error marks SSRC for a restart on the next request and clears the
+  output history. And the "skip forward instead of restart" window is 10 seconds of output samples (it was
+  10 x the source rate, in output units: e.g. 13.8 s at 44.1 -> 32 kHz).
+  Existed since the SSRC rewrite (classic AviSynth 2.5, December 2003).
+- Fix: ConvertAudio (ConvertAudioToFloat, ConvertAudioTo16bit etc., and the conversions inside other audio
+  filters) was a data race: it answers CACHE_GET_MTMODE with its child's answer, and the child is a guarded clip,
+  which answers MT_NICE_FILTER. So ConvertAudio ran unlocked in several threads, but kept its temporary buffer
+  and the chosen conversion functions in members. Two audio requests at the same time (e.g. two audio
+  visualizer instances reading the audio in GetFrame under Prefetch, while the audio cache in front of it is
+  off) overwrote each other's samples, and when one call grew the buffer, the other read freed memory. Now the
+  buffer is allocated per call and the conversion functions are chosen per call; nothing is shared. Output is
+  bit-identical (all 8/16/24/32 bit and float pairs, also the two-stage ones, checked).
+  Existed since AviSynth+ MT (2014); the hint was passed on to the child since 2005.
+- Fix: audio cache (AvsCache::GetAudio) data race and use-after-free. The cache scores the access pattern and
+  switches itself on (revisits) or off (linear reading). The scoring and the switch ran before the lock: one thread
+  freed (switch off) or reallocated (switch on) the buffer while another thread, holding the lock, was filling it
+  from the child or copying from it. Two readers of the same clip are enough, e.g. an audio visualizer reading the
+  audio in GetFrame under Prefetch while the host reads the audio track: one linear, one behind it, so the score
+  goes up and down. A two-thread test crashed in every run within 1-5 seconds; now 0 wrong samples in 800k reads.
+  The score, the switch and the buffer are changed under the lock now; with the cache off the child is still
+  called without the lock. Also: on a cache restart the cached range was set before reading the child, so after
+  an error in the source audio the next request in that range got unread data; now it is set after the read.
+  Existed since 3.7.3 (audio cache added back from classic AviSynth).
 - Fix: LoadPlugin("") and LoadCPlugin("") (an empty file name) terminated the whole program: GetFullPathNameWrapUtf8
   called the throwing std::filesystem::absolute, which throws on an empty path, and nothing caught it. It uses the
   error_code overload now and leaves the name as it is, the caller reports "Cannot load file ''".
@@ -468,11 +826,24 @@ Bugfixes, crash or hang on unusual parameters or input:
   1 MB, the usual stack size of a Windows program, it overflowed. E.g. 5.1 48 kHz at fps 0.5 (a slide show with
   2 s per image), or 5.1 96 kHz at 1 fps. The buffers are on the heap now.
   Existed since classic AviSynth.
+- Fix: ChangeFPS(0) (numerator 0) crashed with an integer division by zero (linear=true, the default); now an
+  error, as a 0 denominator. Existed since classic AviSynth.
+- Fix: Expr, C code path: stack overflow with "pow 3". The optimizer replaces "x 3 pow" by "x dup dup * *",
+  which needs one stack element more than the parser counted; the C paths (vector and single pixel) allocate
+  their stack by the parsed count and wrote past its end when the pow was at the deepest point of the
+  expression: crash or silent memory corruption (found with "x 128 - 3 pow 0.001 *", segmentation fault on
+  aarch64). The C path is used on non-x86 CPUs, with optSSE2=false, and when an expression contains asin,
+  acos or atan; the x86 JIT was not affected. Existed since AviSynth+ r2542 (2017, pow optimization).
 
 Bugfixes, undefined behaviour, NaN parameters, cosmetics:
   Undefined behaviour (UB): an operation whose result the C++ standard leaves open, e.g. a NaN converted to an
   integer or a shift by 32 bits; the compiler may do anything. Here the result was not used or was the same on the
   tested platforms. Found by UndefinedBehaviorSanitizer (UBSan) builds.
+- Fix: ResampleAudio (int16 and float paths): the input samples kept from the previous request were moved to the
+  start of the buffer with memcpy, although source and destination overlap whenever the request advances by less
+  than the kept part ("Assume 32bit separation is okay"). memcpy on overlapping memory is undefined; MSVC's copies
+  forward and worked, other C libraries may copy in another order. memmove now. Output unchanged (checked:
+  int16 to 48000 and 22050 Hz, float to 32000 Hz). Existed since the ResampleAudio refactor (2005).
 - Fix: AudioSamplesFromFrames (used by Trim, AudioDub, BlankClip, AssumeFPS and others): the 64 bit product of
   frames, sample rate and frame rate denominator overflowed on degenerate frame rates. E.g. at 192 kHz with a
   denominator of about 2^30, after about 46 000 frames, the sample positions became garbage or negative. The
@@ -524,6 +895,11 @@ Optimizations:
 - Optimization: Text and Subtitle(gdi=false): non-fading luma loops skip empty bitmap bytes; chroma walks only the
   set bits of the bitmap, without branching on them; rectangle weights are computed once per column.
   About 20-35% quicker without halo and fading (19 lines of text, frame copies excluded).
+- Optimization: Subtitle (gdi=true) on subsampled formats and YUY2: the chroma mask rows (base alpha, U, V
+  filtered with the chroma placement kernel) are prepared once after the text is rendered and kept for the
+  following frames, instead of being prepared again on every frame over the full frame width. Output is the same
+  (bit-identical in 258 cases: all formats, placements, halo, edges; C, SSE4.1, AVX2). Three Subtitles on
+  1080p YV12: 0.44 -> 0.29 ms per frame; a large two-line subtitle 5-25% quicker.
 - Optimization: SSE2 emulation of the SSE4.1 _mm_min_epu16 / _mm_max_epu16 (used without SSE4.1 by Limiter,
   Blur/Sharpen and the 10-14 bit resizers): 2 instructions (saturating subtract trick) instead of 5
   (compare + blend). The pack + clamp-to-limit helpers in avs_simd_c.h (MSVC SSE2 build, e.g. the C resizer):

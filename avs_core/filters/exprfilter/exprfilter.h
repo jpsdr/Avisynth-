@@ -6,8 +6,17 @@
 
 #include <avisynth.h>
 #include <mutex>
+#include <string>
+#include <vector>
 #ifdef AVS_POSIX
 #include <sys/mman.h>
+#endif
+
+// AArch64 JIT (aarch64/expr_jit_neon.cpp). Only compiler and target wide macros
+// here: every source file including this header must see the same ExprData.
+#if defined(NEON_INTRINSICS) && (defined(__aarch64__) || defined(_M_ARM64))
+#define EXPR_JIT_A64
+#include "a64platform.h"
 #endif
 
 #define MAX_C_VECT 16 // C Expr part: 16*float has still have benefit, less interpreter overhead.
@@ -37,7 +46,7 @@
 
 // pad to 32 bytes boundary in x86: 64 * sizeof(pointer) is 32 byte aligned
 #define RWPTR_START_OF_USERVARIABLES (RWPTR_START_OF_INTERNAL_FRAMEPROP_VARIABLES + MAX_FRAMEPROP_VARIABLES) // count = max.256 (for 2*ymm sized variables)
-#define RWPTR_SIZE (RWPTR_START_OF_USERVARIABLES + MAX_USER_VARIABLES * (2*32 / sizeof(void *)))
+#define RWPTR_SIZE (RWPTR_START_OF_USERVARIABLES + MAX_USER_VARIABLES * (4*32 / sizeof(void *))) // up to 4 ymm lanes per variable
 
 struct split1 {
   enum empties_t { empties_ok, no_empties };
@@ -180,15 +189,20 @@ struct ExprData {
   
   size_t maxStackSize;
   int numInputs;
-#ifdef VS_TARGET_CPU_X86
+  int pixelsPerIter[4]; // pixels per iteration of proc (lanes * register width), 0: no JIT code
+#if defined(VS_TARGET_CPU_X86) || defined(EXPR_JIT_A64)
   typedef void(*ProcessLineProc)(void *rwptrs, intptr_t ptroff[RWPTR_SIZE], intptr_t niter, uint32_t spatialY);
   ProcessLineProc proc[4]; // 4th: alpha
   size_t procSize[4]; // mapped size of proc, for munmap
-  ExprData() : clips(), vi(), proc(), procSize() {}
+  ExprData() : clips(), vi(), pixelsPerIter(), proc(), procSize() {}
 #else
-  ExprData() : clips(), vi() {}
+  ExprData() : clips(), vi(), pixelsPerIter() {}
 #endif
   ~ExprData() {
+#ifdef EXPR_JIT_A64
+    for (int i = 0; i < 4; i++) // 4th: alpha
+      a64::freeExecutable(reinterpret_cast<void*>(proc[i]), procSize[i]);
+#endif
 #ifdef VS_TARGET_CPU_X86
     for (int i = 0; i < 4; i++) { // 4th: alpha
       if (!proc[i])
