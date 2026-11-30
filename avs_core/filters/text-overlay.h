@@ -47,6 +47,7 @@
 #include <stdint.h>
 #include <string>
 #include <vector>
+#include <mutex>
 #include "../core/info.h"
 
 // [[maybe_unused]] for data members: Clang needs it (-Wunused-private-field, the fields are n/a in
@@ -172,6 +173,14 @@ private:
   uint16_t* soa_buf;   // single allocation: w_stride * h * 4 uint16_t
   int w_stride;        // padded row stride (>= w, multiple of 32)
   std::vector<uint16_t> uv_buf_ba, uv_buf_u, uv_buf_v; // scratch for ApplyPlanar_SoA / ApplyYUY2 UV section, sized w
+  // Prepared chroma rows (alpha, U, V downsampled with the chroma placement mask kernel), live rectangle only:
+  // row r holds [ba|u|v], each uv_prep_cw wide, for chroma x = xl_uv..xr_uv. The bitmap is the same on every frame
+  // until the next GetDC, so they are prepared once instead of on every frame (PrepareChroma).
+  std::vector<uint16_t> uv_prep;
+  unsigned alpha_gen;   // incremented by every GetAlphaRect
+  unsigned uv_prep_gen; // alpha_gen uv_prep was prepared for, 0: none
+  int uv_prep_mode, uv_prep_uvw, uv_prep_x0, uv_prep_cw, uv_prep_y0, uv_prep_y1, uv_prep_ystep;
+  const uint16_t* PrepareChroma(MaskMode maskMode, int uv_width, int xl_uv, int xr_uv, int y0, int y1, int ystep);
   rowprep_u16_fn_t rowprep_fns[MASK_MODE_COUNT]; // one per MaskMode, SIMD variant selected at construction
   int chromaplacement; // ChromaLocation_e, mapped to the mask kernel in Apply()
   HDC hdcAntialias;
@@ -448,12 +457,10 @@ public:
 
   int __stdcall SetCacheHints(int cachehints, int frame_range) override {
     AVS_UNUSED(frame_range);
-    return cachehints == CACHE_GET_MTMODE ? MT_SERIALIZED : 0;
-      // Antialiaser usage -> MT_MULTI_INSTANCE (with NICE_FILTER rect area conflicts)
-      // show_graph gathers data of last n frames inside class -> conditional MT_SERIALIZED
-      // logfile writing: if log -> conditional MT_SERIALIZED
-      // display of global counters -> MT_SERIALIZED
-      // So least common multiple -> MT_SERIALIZED
+    return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+      // Antialiaser, show_graph history, log file and the running totals are shared by all frames:
+      // GetFrame locks compare_mutex from the totals on. Not MT_SERIALIZED: that locks GetFrame with
+      // the child calls, the chains before Compare would run on one thread at a time under Prefetch.
   }
 
 
@@ -465,6 +472,7 @@ private:
   std::shared_ptr<const BitmapFont> current_font;
   int chromaplacement;
   PClip child2;
+  std::mutex compare_mutex;
   uint32_t mask;
   uint64_t mask64;
   int masked_bytes;

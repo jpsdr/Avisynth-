@@ -34,6 +34,9 @@
 
 #include "ssrc-convert.h"
 #include <avs/config.h>
+#include <algorithm>
+#include <cstring>
+#include <numeric>
 #ifdef AVS_WINDOWS
 #include <avs/win.h>
 #endif
@@ -77,6 +80,10 @@ SSRC::SSRC(PClip _child, int _target_rate, bool _fast, IScriptEnvironment* env)
   inputReadOffset = 0;
   res->Write(srcbuffer, input_samples * vi.AudioChannels());
 
+  // 4 seconds of output history: readers that are behind (a host reading the audio while a filter
+  // requests it in GetFrame, Prefetch threads) are served from it instead of a restart.
+  hist.Init((int64_t)target_rate * 4, vi.AudioChannels());
+  hist.Reset(next_sample, 0); // silence preroll from -1 s; the stream starts at 0
 }
 
  /***************************************
@@ -90,44 +97,95 @@ SSRC::SSRC(PClip _child, int _target_rate, bool _fast, IScriptEnvironment* env)
 
 void __stdcall SSRC::GetAudio(void* buf, int64_t start, int64_t count, IScriptEnvironment* env)
 {
+  std::lock_guard<std::mutex> lock(audio_mutex); // the state below: one call at a time; video is not locked
   if (skip_conversion) {
 		child->GetAudio(buf, start, count, env);
 		return;
 	}
 
-  count *= vi.AudioChannels();   // This is how SSRC keeps count. We'll do the same
+  // At most one second per piece: the resampler counts samples in int, a huge request would overflow.
+  // The pieces continue each other, so this costs nothing.
+  const int nch = vi.AudioChannels();
+  SFLOAT* out = (SFLOAT*)buf;
+  try {
+    while (count > 0) {
+      const int64_t n = std::min(count, (int64_t)target_rate);
+      GetAudioPiece(out, start, n, env);
+      out += n * nch;
+      start += n;
+      count -= n;
+    }
+  }
+  catch (...) {
+    // A child error can leave the resampler half fed: restart on the next request
+    force_restart = true;
+    hist.Reset(next_sample, next_sample);
+    throw;
+  }
+}
 
-  if (start != next_sample) {  // Reset on seek
+void SSRC::GetAudioPiece(void* buf, int64_t start, int64_t count, IScriptEnvironment* env)
+{
+  const int nch = vi.AudioChannels();
+
+  // Behind the resampler, but inside the output history: copy, no restart
+  if (start < next_sample && hist.Has(start)) {
+    const int64_t n = std::min(count, next_sample - start);
+    hist.Read((SFLOAT*)buf, start, n);
+    if (n == count)
+      return;
+    buf = (SFLOAT*)buf + n * nch; // the rest continues from next_sample
+    start += n;
+    count -= n;
+  }
+
+  count *= nch;   // This is how SSRC keeps count. We'll do the same
+
+  if (start != next_sample || force_restart) {  // Reset on seek
     bool skip_restart = false;
 
-    if (start > next_sample) { // Don't seek if within 10 sek, but skip
-      if ((next_sample + input_samples * 10) > start) {
+    if (start > next_sample && !force_restart) { // Don't seek if within 10 sec, but skip
+      if ((next_sample + (int64_t)target_rate * 10) > start) { // output samples
         skip_restart = true;
       }
     }
 
     if (!skip_restart)  {
-      inputReadOffset = (start * source_rate / target_rate) -  input_samples;  // Floor, Reset at new read position minus ONE second.
+      // Restart one second before 'start' (preroll), on a sample where the input and output grids meet:
+      // every target_rate/gcd output samples are exactly source_rate/gcd input samples. Then the
+      // new resampler has the same phase as a sequential read; otherwise the output after a seek was
+      // shifted by up to one input sample.
+      const int64_t rate_gcd = std::gcd(source_rate, target_rate);
+      const int64_t out_step = target_rate / rate_gcd;
+      const int64_t in_step = source_rate / rate_gcd;
+      const int64_t preroll_start = start - target_rate;
+      const int64_t steps = preroll_start >= 0 ? preroll_start / out_step : -((out_step - 1 - preroll_start) / out_step); // floor
+      inputReadOffset = steps * in_step;
+      delete res; // the old resampler + buffers, leaked on every seek fixed in 3.7.7
       res = SSRC_create(source_rate, target_rate, vi.AudioChannels(), 2, 1, fast);
+      if (!res)
+        env->ThrowError("SSRC: could not resample between the two samplerates.");
       _RPT2(0, "SSRC: Resetting position. Next_sample: %d. Start:%d.!\n", (int)next_sample, (int)start);
-      next_sample = start - target_rate;
+      next_sample = steps * out_step; // the skip below discards the preroll up to 'start'
+      hist.Reset(next_sample, next_sample + target_rate); // the preroll second is the warm-up
+      force_restart = false;
     }
   }
 
 
-  int ssrc_samples_tbr = int(count)*sizeof(SFLOAT);  // count in bytes
+  // GetBuffer reports the available output in SFLOAT units, not in bytes
+  const int ssrc_samples_tbr = int(count);
   bool buffer_full = false;
 
 
   if (next_sample < start) { // Skip
     int skip_count = int(start - next_sample) * vi.AudioChannels();
     _RPT1(0,"SSRC: Skipping %u samples", skip_count);
-    int skip_nsamples = skip_count*sizeof(SFLOAT);  // count in bytes
     do {
       int ssrc_samples_av;
       res->GetBuffer(&ssrc_samples_av);
 
-      if (ssrc_samples_av < skip_nsamples) {  // We don't have enough bytes - feed more.
+      if (ssrc_samples_av < skip_count) {  // We don't have enough samples - feed more.
 
         child->GetAudio(srcbuffer, inputReadOffset, input_samples, env);
         inputReadOffset += input_samples;
@@ -135,8 +193,9 @@ void __stdcall SSRC::GetAudio(void* buf, int64_t start, int64_t count, IScriptEn
         res->Write(srcbuffer, input_samples * vi.AudioChannels());
 
       } else {  // Now we have enough data
+        hist.Append(res->GetBuffer(&ssrc_samples_av), skip_count / nch);
         res->Read(skip_count);
-        next_sample += start;
+        next_sample = start;
         buffer_full = true;
       }
     } while (!buffer_full);
@@ -149,7 +208,7 @@ void __stdcall SSRC::GetAudio(void* buf, int64_t start, int64_t count, IScriptEn
     int ssrc_samples_av;
     SFLOAT* ssrc_samples = res->GetBuffer(&ssrc_samples_av);
 
-    if (ssrc_samples_av < ssrc_samples_tbr) {  // We don't have enough bytes - feed more.
+    if (ssrc_samples_av < ssrc_samples_tbr) {  // We don't have enough samples - feed more.
 
       child->GetAudio(srcbuffer, inputReadOffset, input_samples, env);
       inputReadOffset += input_samples;
@@ -157,7 +216,8 @@ void __stdcall SSRC::GetAudio(void* buf, int64_t start, int64_t count, IScriptEn
 
     } else {  // Now we have enough data
 
-      env->BitBlt((BYTE*)buf, ssrc_samples_tbr, (BYTE*)ssrc_samples, ssrc_samples_tbr, ssrc_samples_tbr , 1);
+      memcpy(buf, ssrc_samples, (size_t)ssrc_samples_tbr * sizeof(SFLOAT));
+      hist.Append(ssrc_samples, count / nch);
       res->Read((unsigned int)count);
       buffer_full = true;
     }
