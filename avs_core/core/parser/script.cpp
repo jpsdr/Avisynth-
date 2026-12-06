@@ -257,7 +257,7 @@ extern const AVSFunction Script_functions[] = {
   { "Assert", BUILTIN_FUNC_PREFIX, "s", AssertEval },
 
   { "SetMemoryMax", BUILTIN_FUNC_PREFIX, "[]i[type]i[index]i", SetMemoryMax }, // Neo
-  { "SetWorkingDir", BUILTIN_FUNC_PREFIX, "s", SetWorkingDir },
+  { "SetWorkingDir", BUILTIN_FUNC_PREFIX, "s[utf8]b", SetWorkingDir },
   { "Exist",         BUILTIN_FUNC_PREFIX, "s[utf8]b", Exist },
 
   { "Chr",    BUILTIN_FUNC_PREFIX, "i", AVSChr },
@@ -307,7 +307,7 @@ extern const AVSFunction Script_functions[] = {
 
   { "SetFilterMTMode",  BUILTIN_FUNC_PREFIX, "si[force]b", SetFilterMTMode  },
   { "Prefetch",         BUILTIN_FUNC_PREFIX, "c[threads]i[frames]i", Prefetcher::Create },
-  { "SetLogParams",     BUILTIN_FUNC_PREFIX, "[target]s[level]i", SetLogParams },
+  { "SetLogParams",     BUILTIN_FUNC_PREFIX, "[target]s[level]i[utf8]b", SetLogParams },
   { "LogMsg",           BUILTIN_FUNC_PREFIX, "si", LogMsg },
   { "SetCacheMode",     BUILTIN_FUNC_PREFIX, "[mode]i", SetCacheMode }, // Neo
   { "SetDeviceOpt",     BUILTIN_FUNC_PREFIX, "[opt]i[val]i", SetDeviceOpt }, // Neo
@@ -353,6 +353,8 @@ extern const AVSFunction Script_functions[] = {
   { "ArrayGet",  BUILTIN_FUNC_PREFIX, ".s", ArrayGet },
     // classic array indexing background helper: e.g. a[3,4] -> ArrayGet(a, [2,3])
   { "ArrayGet",  BUILTIN_FUNC_PREFIX, ".i+", ArrayGet }, // .+i+ syntax is not possible.
+    // mixed: a["channels", "FR", 1], each string is a key lookup at its level (3.7.7)
+  { "ArrayGet",  BUILTIN_FUNC_PREFIX, "..+", ArrayGet },
     // dictionary type array key -> index lookup, -1 if not found
   { "ArrayIndexOf", BUILTIN_FUNC_PREFIX, ".s", ArrayIndexOf },
     // length can be zero
@@ -538,7 +540,7 @@ AVSValue AssertEval(AVSValue args, void*, IScriptEnvironment* env)
 {
   const char* pred = args[0].AsString();
   AVSValue eval_args[] = { args[0].AsString(), "asserted expression" };
-  AVSValue val = env->Invoke("Eval", AVSValue(eval_args, 2));
+  AVSValue val = env->Invoke("Eval", AVSValue(eval_args, 2)); // a UTF-8 script's flag stays (inherited)
   if (!val.IsBool())
     env->ThrowError("Assert: expression did not evaluate to true or false: \"%s\"", pred);
   if (!val.AsBool())
@@ -575,6 +577,19 @@ AVSValue EvalOop(AVSValue args, void*, IScriptEnvironment* env)
   }
   env->SetVar("last", prev_last);            // Restore implicit last
   return result;
+}
+
+// Import: a UTF-8 BOM is fine (Eval skips it and treats the script as UTF-8); UTF-16 and UTF-32
+// files are refused with a hint (they would stop at the first zero byte or fail in the tokenizer).
+static void CheckScriptEncoding(const char* data, size_t size, const char* script_name, IScriptEnvironment* env)
+{
+  const unsigned char* q = reinterpret_cast<const unsigned char*>(data);
+  const bool utf32 = size >= 4 &&
+    ((q[0] == 0xFF && q[1] == 0xFE && q[2] == 0 && q[3] == 0) || (q[0] == 0 && q[1] == 0 && q[2] == 0xFE && q[3] == 0xFF));
+  const bool utf16 = size >= 2 && ((q[0] == 0xFF && q[1] == 0xFE) || (q[0] == 0xFE && q[1] == 0xFF));
+  if (utf32 || utf16)
+    env->ThrowError("Import: %s source files are not supported, "
+      "re-save the script as UTF-8 (with or without BOM) or ANSI: \"%s\"", utf32 ? "UTF-32" : "UTF-16", script_name);
 }
 
 AVSValue Import(AVSValue args, void*, IScriptEnvironment* env)
@@ -688,19 +703,6 @@ AVSValue Import(AVSValue args, void*, IScriptEnvironment* env)
     if (!status)
       env->ThrowError("Import: unable to read \"%s\"", script_name);
 
-    // Give poor Unicode users a hint they need to use ANSI encoding import"
-    if (size >= 2) {
-      unsigned char* q = reinterpret_cast<unsigned char*>(buf.data());
-
-      if ((q[0] == 0xFF && q[1] == 0xFE) || (q[0] == 0xFE && q[1] == 0xFF))
-        env->ThrowError("Import: Unicode source files are not supported, "
-          "re-save script with ANSI or UTF8 w/o BOM encoding! : \"%s\"", script_name);
-
-      if (q[0] == 0xEF && q[1] == 0xBB && q[2] == 0xBF)
-        env->ThrowError("Import: UTF-8 source files with BOM are not supported, "
-          "re-save script with ANSI or UTF8 w/o BOM encoding! : \"%s\"", script_name);
-    }
-
 #else // adapted from AvxSynth
     std::string file_part = fs::path(script_name).filename().string();
     std::string full_path = fs::path(script_name).remove_filename();
@@ -742,8 +744,16 @@ AVSValue Import(AVSValue args, void*, IScriptEnvironment* env)
 #endif
 
     buf[size] = 0;
+
+    // A UTF-8 BOM marks a UTF-8 script: Eval recognizes and skips it. UTF-16/32 cannot be parsed.
+    CheckScriptEncoding(buf.data(), size, script_name, env);
+
     AVSValue eval_args[] = { buf.data(), script_name };
-    result = env->Invoke("Eval", AVSValue(eval_args, 2));
+    {
+      // each file is decided by its own BOM, not by the script that imports it
+      ScriptUtf8Scope file_scope(false);
+      result = env->Invoke("Eval", AVSValue(eval_args, 2));
+    }
     //env->ThrowError("Import: test %s size %d\n", buf.data(), (int)size);
   }
 
@@ -759,13 +769,27 @@ AVSValue Import(AVSValue args, void*, IScriptEnvironment* env)
 }
 
 
-AVSValue ScriptName(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptName$"); }
-AVSValue ScriptFile(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptFile$"); }
-AVSValue ScriptDir (AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptDir$" ); }
+// In a UTF-8 script (BOM) these return the UTF-8 form, like ScriptNameUtf8() etc.: the script's own strings are
+// UTF-8 and its file name parameters get utf8=true, so ScriptDir() + "file.avi" must be UTF-8 as well.
+static bool CalledFromUtf8Script(IScriptEnvironment* env)
+{
+  return static_cast<InternalEnvironment*>(env)->GetScriptUtf8();
+}
+AVSValue ScriptName(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef(CalledFromUtf8Script(env) ? "$ScriptNameUtf8$" : "$ScriptName$"); }
+AVSValue ScriptFile(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef(CalledFromUtf8Script(env) ? "$ScriptFileUtf8$" : "$ScriptFile$"); }
+AVSValue ScriptDir (AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef(CalledFromUtf8Script(env) ? "$ScriptDirUtf8$" : "$ScriptDir$" ); }
 AVSValue ScriptNameUtf8(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptNameUtf8$"); }
 AVSValue ScriptFileUtf8(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptFileUtf8$"); }
 AVSValue ScriptDirUtf8(AVSValue args, void*, IScriptEnvironment* env) { return env->GetVarDef("$ScriptDirUtf8$"); }
-AVSValue SetWorkingDir(AVSValue args, void*, IScriptEnvironment* env) { return env->SetWorkingDir(args[0].AsString()); }
+AVSValue SetWorkingDir(AVSValue args, void*, IScriptEnvironment* env)
+{
+#ifdef AVS_WINDOWS
+  // utf8: the folder name is UTF-8 (given true in a UTF-8 script)
+  if (args[1].AsBool(false))
+    return SetCurrentDirectoryW(Utf8ToWideChar(args[0].AsString()).get()) ? 0 : 1;
+#endif
+  return env->SetWorkingDir(args[0].AsString());
+}
 
 AVSValue Muldiv(AVSValue args, void*, IScriptEnvironment* ) {
   // designed for 32 bits, no change other than read int64 parameters, 
@@ -2453,9 +2477,10 @@ AVSValue SetLogParams(AVSValue args, void*, IScriptEnvironment* env)
 {
     const char* target = args[0].AsString("stderr");
     const int level = args[1].AsInt(LOGLEVEL_INFO);
+    const bool utf8 = args[2].AsBool(false); // file name in UTF-8 (Windows); given true in a UTF-8 script
 
     InternalEnvironment *envi = static_cast<InternalEnvironment*>(env);
-    envi->SetLogParams(target, level);
+    envi->SetLogParams(target, level, utf8);
     return AVSValue();
 }
 
@@ -2863,50 +2888,66 @@ AVSValue ArrayCreate(AVSValue args, void*, IScriptEnvironment* env)
 
 AVSValue IsArray(AVSValue args, void*, IScriptEnvironment* env) { return args[0].IsArray(); }
 
+// The [key, value] pair of a dictionary style array (case insensitive key match), -1 if not found.
+// { {"a", element1}, { "b", element2 }, etc..}
+static int ArrayFindKey(const AVSValue& dict, const char* tag, IScriptEnvironment* env)
+{
+  const int size = dict.ArraySize();
+  for (int i = 0; i < size; i++)
+  {
+    const AVSValue& currentTagValue = dict[i]; // two elements e.g. { "b", element2 }
+    if (!currentTagValue.IsArray())
+      env->ThrowError("ArrayGet: Array must contain array[string, any] elements for dictionary lookup");
+    if (currentTagValue.ArraySize() < 2)
+      env->ThrowError("ArrayGet: Internal array must have at least two elements (tag, value)");
+    const AVSValue& currentTag = currentTagValue[0];
+    if (currentTag.IsString() && !lstrcmpi(currentTag.AsString(), tag))
+      return i;
+  }
+  return -1;
+}
+
 AVSValue ArrayGet(AVSValue args, void*, IScriptEnvironment* env)
 {
-  // signature .i+
-  // parameters: [0] array to index; [1] one or more integer indexes or a string
+  // signatures .s, .i+ and ..+
+  // parameters: [0] array to index; [1] a string, or one or more indexes: integers or strings (key lookup)
+  // Walks by reference, only the result is copied.
   if (!args[0].IsArray())
     env->ThrowError("ArrayGet: array type required.");
-  const int size = args[0].ArraySize();
   if (args[1].IsString()) {
-    // associative search
-    // linear search and case insensitive key match
-    // { {"a", element1}, { "b", element2 }, etc..}
-    const char* tag = args[1].AsString();
-    for (int i = 0; i < size; i++)
-    {
-      AVSValue currentTagValue = args[0][i]; // two elements e.g. { "b", element2 }
-      if (!currentTagValue.IsArray())
-        env->ThrowError("ArrayGet: Array must contain array[string, any] elements for dictionary lookup");
-      if (currentTagValue.ArraySize() < 2)
-        env->ThrowError("ArrayGet: Internal array must have at least two elements (tag, value)");
-      AVSValue currentTag = currentTagValue[0];
-      if (currentTag.IsString() && !lstrcmpi(currentTag.AsString(), tag))
-      {
-        return currentTagValue[1];
-      }
-    }
-    return AVSValue(); // undefined if not found
+    // associative search, linear and case insensitive
+    const int found = ArrayFindKey(args[0], args[1].AsString(), env);
+    return found < 0 ? AVSValue() : args[0][found][1]; // undefined if not found
   }
   else if (args[1].IsArray()) {
     // array, even is only a single index is used
-    AVSValue indexes = args[1];
-    AVSValue currentValue = args[0];
+    const AVSValue& indexes = args[1];
+    const AVSValue* currentValue = &args[0];
     int index_count = indexes.ArraySize(); // array of parameters. a[1,2] -> [1,2]
     if (index_count == 0)
       env->ThrowError("ArrayGet: no index specified");
     for (int i = 0; i < index_count; i++)
     {
-      if (!currentValue.IsArray())
+      if (!currentValue->IsArray())
         env->ThrowError("ArrayGet: not an array. Index=%d", i);
+      if (indexes[i].IsString()) {
+        const int found = ArrayFindKey(*currentValue, indexes[i].AsString(), env);
+        if (found < 0) {
+          if (i == index_count - 1)
+            return AVSValue(); // undefined if not found, as ArrayGet(a, "key")
+          env->ThrowError("ArrayGet: key \"%s\" not found. Problematic index count: %d", indexes[i].AsString(), i + 1);
+        }
+        currentValue = &(*currentValue)[found][1];
+        continue;
+      }
+      if (!indexes[i].IsInt())
+        env->ThrowError("ArrayGet: Invalid array index, must be integer or string. Problematic index count: %d", i + 1);
       int currentIndex = indexes[i].AsInt();
-      if (currentIndex < 0 || currentIndex >= currentValue.ArraySize())
+      if (currentIndex < 0 || currentIndex >= currentValue->ArraySize())
         env->ThrowError("ArrayGet: Array index out of range. Problematic index count: %d", i + 1);
-      currentValue = currentValue[currentIndex];
+      currentValue = &(*currentValue)[currentIndex];
     }
-    return currentValue;
+    return *currentValue;
   }
   env->ThrowError("ArrayGet: Invalid array index, must be integer or string, or comma separated integers");
   // unreachable, but to avoid compiler warning
@@ -2980,6 +3021,9 @@ AVSValue ArrayIns(AVSValue args, void* user_data, IScriptEnvironment* env)
     mode == APPEND && index_count == 0 ? orig_size + 1 :
     mode == INSERT && index_count == 1 ? orig_size + 1 :
     orig_size; // replace and recursive other cases
+
+  if (new_size > 32767) // AVSValue::array_size is a short
+    env->ThrowError("%s: the array size limit (32767) is reached", funcname);
 
   std::vector<AVSValue> new_val(new_size);
 
@@ -3105,6 +3149,8 @@ AVSValue ArraySetByKey(AVSValue args, void* user_data, IScriptEnvironment* env)
   // Have to copy the original array even when replacing an existing value,
   // we cannot modify the original array in place.
   const int new_size = (found >= 0) ? size : size + 1;
+  if (new_size > 32767) // AVSValue::array_size is a short
+    env->ThrowError("%s: the array size limit (32767) is reached", funcname);
   std::vector<AVSValue> new_val(new_size);
   for (int i = 0; i < size; i++)
     new_val[i] = args[0][i]; // avs+: automatic deep copy
@@ -3137,26 +3183,20 @@ bool customCompareString(const std::pair<const AVSValue*, int>& a, const std::pa
   return std::strcmp((a.first)->AsString(), (b.first)->AsString()) < 0;
 }
 
-AVSValue ArraySort(AVSValue args, void* user_data, IScriptEnvironment* env)
+// Shared by ArraySort and the in-place ArraySort of a variable (expression.cpp): the same order and checks.
+int ArraySortOrder(const AVSValue& arr, std::vector<std::pair<const AVSValue*, int>>& order)
 {
-  // [0] array to sort;
-
-  if (!args[0].IsArray())
-    env->ThrowError("ArraySort error: array type required.");
-
-  const auto size = args[0].ArraySize();
-
+  const int size = arr.ArraySize();
+  order.resize(size);
   if (size == 0)
-    return AVSValue(nullptr, 0); // zero array
-
-  std::vector<std::pair<const AVSValue*, int>> indexedArr(size);
+    return ARRAYSORT_OK;
 
   // Create a pair of (element reference, index) with type checks
   // Note: integers and float can be mixed, sort by the broadest type
-  AvsValueType finalType = (args[0][0]).GetType();
+  AvsValueType finalType = arr[0].GetType();
   for (int i = 0; i < size; ++i) {
-    indexedArr[i] = { &args[0][i], i };
-    AvsValueType currentType = indexedArr[i].first->GetType();
+    order[i] = { &arr[i], i };
+    AvsValueType currentType = order[i].first->GetType();
     if (finalType == AvsValueType::VALUE_TYPE_INT && currentType == AvsValueType::VALUE_TYPE_LONG)
     {
       // promote int to long; note: since v11: long (int64) exists
@@ -3175,11 +3215,11 @@ AVSValue ArraySort(AVSValue args, void* user_data, IScriptEnvironment* env)
     // cannot mix bools, ints and strings
     if (finalType == AvsValueType::VALUE_TYPE_STRING) {
       if (currentType != AvsValueType::VALUE_TYPE_STRING)
-        env->ThrowError("ArraySort: array contains different basic types, string expected.");
+        return ARRAYSORT_STRING_EXPECTED;
     }
     else if (finalType == AvsValueType::VALUE_TYPE_BOOL) {
       if (currentType != AvsValueType::VALUE_TYPE_BOOL)
-        env->ThrowError("ArraySort: array contains different basic types, bool expected.");
+        return ARRAYSORT_BOOL_EXPECTED;
     }
     else {
       // int-like or float-like
@@ -3187,21 +3227,43 @@ AVSValue ArraySort(AVSValue args, void* user_data, IScriptEnvironment* env)
         currentType != AvsValueType::VALUE_TYPE_LONG &&
         currentType != AvsValueType::VALUE_TYPE_FLOAT &&
         currentType != AvsValueType::VALUE_TYPE_DOUBLE)
-        env->ThrowError("ArraySort: array contains different basic types, number expected.");
+        return ARRAYSORT_NUMBER_EXPECTED;
     }
   }
 
   switch(finalType){
-  case AvsValueType::VALUE_TYPE_BOOL: std::sort(indexedArr.begin(), indexedArr.end(), customCompareBool); break;
+  case AvsValueType::VALUE_TYPE_BOOL: std::sort(order.begin(), order.end(), customCompareBool); break;
   case AvsValueType::VALUE_TYPE_INT:
   case AvsValueType::VALUE_TYPE_LONG:
-    std::sort(indexedArr.begin(), indexedArr.end(), customCompareInt); break;
+    std::sort(order.begin(), order.end(), customCompareInt); break;
   case AvsValueType::VALUE_TYPE_FLOAT:
   case AvsValueType::VALUE_TYPE_DOUBLE:
-    std::sort(indexedArr.begin(), indexedArr.end(), customCompareFloat); break;
-  case AvsValueType::VALUE_TYPE_STRING: std::sort(indexedArr.begin(), indexedArr.end(), customCompareString); break;
+    std::sort(order.begin(), order.end(), customCompareFloat); break;
+  case AvsValueType::VALUE_TYPE_STRING: std::sort(order.begin(), order.end(), customCompareString); break;
   default:
-    env->ThrowError("ArraySort: unsupported data type");
+    return ARRAYSORT_UNSUPPORTED;
+  }
+  return ARRAYSORT_OK;
+}
+
+AVSValue ArraySort(AVSValue args, void* user_data, IScriptEnvironment* env)
+{
+  // [0] array to sort;
+
+  if (!args[0].IsArray())
+    env->ThrowError("ArraySort error: array type required.");
+
+  const auto size = args[0].ArraySize();
+
+  if (size == 0)
+    return AVSValue(nullptr, 0); // zero array
+
+  std::vector<std::pair<const AVSValue*, int>> indexedArr;
+  switch (ArraySortOrder(args[0], indexedArr)) {
+  case ARRAYSORT_STRING_EXPECTED: env->ThrowError("ArraySort: array contains different basic types, string expected.");
+  case ARRAYSORT_BOOL_EXPECTED: env->ThrowError("ArraySort: array contains different basic types, bool expected.");
+  case ARRAYSORT_NUMBER_EXPECTED: env->ThrowError("ArraySort: array contains different basic types, number expected.");
+  case ARRAYSORT_UNSUPPORTED: env->ThrowError("ArraySort: unsupported data type");
   }
 
   // copy the results once

@@ -878,6 +878,7 @@ public:
   void AutoloadPlugins();
   void AddFunction(const char* name, const char* params, INeoEnv::ApplyFunc apply, void* user_data, const char *exportVar);
   bool InternalFunctionExists(const char* name);
+  bool PluginFunctionExists(const char* name); // loaded plugin or script function, no autoload
   void AdjustMemoryConsumption(size_t amount, bool minus);
   void SetFilterMTMode(const char* filter, MtMode mode, bool force);
   void SetFilterMTMode(const char* filter, MtMode mode, MtWeight weight);
@@ -894,7 +895,7 @@ public:
   ClipDataStore* ClipData(IClip* clip);
   MtMode GetDefaultMtMode() const;
   bool FilterHasMtMode(const Function* filter) const;
-  void SetLogParams(const char* target, int level);
+  void SetLogParams(const char* target, int level, bool utf8);
   void LogMsg(int level, const char* fmt, ...);
   void LogMsg_valist(int level, const char* fmt, va_list va);
   void LogMsgOnce(const OneTimeLogTicket& ticket, int level, const char* fmt, ...);
@@ -905,7 +906,7 @@ public:
   /* INeoEnv */
   bool Invoke_(AVSValue *result, const AVSValue& implicit_last,
     const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
-    InternalEnvironment* env_thread, bool is_runtime);
+    InternalEnvironment* env_thread, bool is_runtime, int script_utf8 = InternalEnvironment::SCRIPT_UTF8_KEEP);
 
   PDevice GetDevice(AvsDeviceType device_type, int device_index) const;
   int SetMemoryMax(AvsDeviceType type, int index, int mem);
@@ -1345,14 +1346,9 @@ struct ScriptEnvironmentTLS
   BufferPool buffer_pool;
   Device* currentDevice;
   bool closing;                 // Used to avoid deadlock, if vartable is being accessed while shutting down (Popcontext)
-  bool supressCaching;
   int ImportDepth;
-  int getFrameRecursiveCount;
-
-  // Concurrent GetFrame with Invoke causes deadlock.
-  // Increment this variable when Invoke running
-  // to prevent submitting job to threadpool
-  int suppressThreadCount;
+  // GetFrame and Invoke depth, cache growth suppression and the UTF-8 script flag are kept per OS thread,
+  // see ThreadCallState.h
 
   FilterGraphNode* currentGraphNode;
   volatile long refcount;
@@ -1363,10 +1359,7 @@ struct ScriptEnvironmentTLS
     , buffer_pool(core)
     , currentDevice(NULL)
     , closing(false)
-    , supressCaching(false)
     , ImportDepth(0)
-    , getFrameRecursiveCount(0)
-    , suppressThreadCount(0)
     , currentGraphNode(nullptr)
     , refcount(1)
   {
@@ -1386,6 +1379,36 @@ __declspec(thread) ScriptEnvironmentTLS* g_TLS = nullptr;
 #else
 __thread ScriptEnvironmentTLS* g_TLS = nullptr;
 #endif
+
+// per OS thread call stack state, see ThreadCallState.h; stored like g_TLS
+#if defined(AVS_WINDOWS) && !defined(__GNUC__) && defined(XP_TLS)
+// the value itself in the TLS slot (main.cpp allocates the indexes)
+extern DWORD dwTlsIndexFrameDepth, dwTlsIndexInvokeDepth, dwTlsIndexSuppressCaching, dwTlsIndexScriptUtf8;
+#  define CALLSTATE_GET(type, name) ((type)(intptr_t)TlsGetValue(dwTlsIndex##name))
+#  define CALLSTATE_SET(name, value) TlsSetValue(dwTlsIndex##name, (LPVOID)(intptr_t)(value))
+#else
+#  if defined(AVS_WINDOWS) && !defined(__GNUC__)
+#    define CALLSTATE_THREAD __declspec(thread)
+#  else
+#    define CALLSTATE_THREAD __thread
+#  endif
+static CALLSTATE_THREAD int g_FrameDepth = 0;
+static CALLSTATE_THREAD int g_InvokeDepth = 0;
+static CALLSTATE_THREAD bool g_SuppressCaching = false;
+static CALLSTATE_THREAD bool g_ScriptUtf8 = false;
+#  define CALLSTATE_GET(type, name) (g_##name)
+#  define CALLSTATE_SET(name, value) (g_##name = (value))
+#endif
+int ThreadCallState::FrameDepth() { return CALLSTATE_GET(int, FrameDepth); }
+void ThreadCallState::SetFrameDepth(int depth) { CALLSTATE_SET(FrameDepth, depth); }
+int ThreadCallState::InvokeDepth() { return CALLSTATE_GET(int, InvokeDepth); }
+void ThreadCallState::SetInvokeDepth(int depth) { CALLSTATE_SET(InvokeDepth, depth); }
+bool ThreadCallState::SuppressCaching() { return CALLSTATE_GET(bool, SuppressCaching); }
+void ThreadCallState::SetSuppressCaching(bool on) { CALLSTATE_SET(SuppressCaching, on); }
+bool ThreadCallState::ScriptUtf8() { return CALLSTATE_GET(bool, ScriptUtf8); }
+void ThreadCallState::SetScriptUtf8(bool on) { CALLSTATE_SET(ScriptUtf8, on); }
+#undef CALLSTATE_GET
+#undef CALLSTATE_SET
 
 class ThreadScriptEnvironment : public InternalEnvironment
 {
@@ -2021,9 +2044,10 @@ public:
 
   // King of all Invoke versions: no-throw Invoke + implicit last + funtion name + function definition
   bool __stdcall Invoke_(AVSValue *result, const AVSValue& implicit_last,
-    const char* name, const Function *f, const AVSValue& args, const char* const* arg_names)
+    const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
+    int script_utf8)
   {
-    return core->Invoke_(result, implicit_last, name, f, args, arg_names, this, IsRuntime());
+    return core->Invoke_(result, implicit_last, name, f, args, arg_names, this, IsRuntime(), script_utf8);
   }
 
   bool __stdcall MakeWritable(PVideoFrame* pvf)
@@ -2207,9 +2231,9 @@ public:
     case AEP_THREAD_ID:
       return DISPATCH(thread_id);
     case AEP_SUPPRESS_THREAD:
-      return DISPATCH(suppressThreadCount);
+      return ThreadCallState::InvokeDepth();
     case AEP_GETFRAME_RECURSIVE:
-      return DISPATCH(getFrameRecursiveCount);
+      return ThreadCallState::FrameDepth();
     default:
       return core->GetEnvProperty(prop);
     }
@@ -2255,9 +2279,9 @@ public:
     return core->GetDefaultMtMode();
   }
 
-  void __stdcall SetLogParams(const char* target, int level)
+  void __stdcall SetLogParams(const char* target, int level, bool utf8)
   {
-    core->SetLogParams(target, level);
+    core->SetLogParams(target, level, utf8);
   }
 
   // stdcall calling convention is not supported on variadic function
@@ -2413,9 +2437,14 @@ public:
     return core->GetCacheMode();
   }
 
-  bool& __stdcall GetSupressCaching()
+  bool __stdcall GetSupressCaching()
   {
-    return DISPATCH(supressCaching);
+    return ThreadCallState::SuppressCaching();
+  }
+
+  void __stdcall SetSupressCaching(bool suppress)
+  {
+    ThreadCallState::SetSuppressCaching(suppress);
   }
 
   size_t __stdcall GetInvokeStackSize()
@@ -2447,16 +2476,36 @@ public:
     return DISPATCH(thread_id);
   }
 
-  int& __stdcall GetFrameRecursiveCount() {
-    return DISPATCH(getFrameRecursiveCount);
+  int __stdcall GetFrameRecursiveCount() {
+    return ThreadCallState::FrameDepth();
   }
 
-  int& __stdcall GetSuppressThreadCount() {
-    return DISPATCH(suppressThreadCount);
+  int __stdcall GetSuppressThreadCount() {
+    return ThreadCallState::InvokeDepth();
+  }
+
+  bool __stdcall GetScriptUtf8() {
+    return ThreadCallState::ScriptUtf8();
   }
 
   FilterGraphNode*& GetCurrentGraphNode() {
     return DISPATCH(currentGraphNode);
+  }
+
+  int __stdcall VarAccess(const char* name, int scope, VarAccessFn fn, void* ctx)
+  {
+    if (DISPATCH(closing)) return -1;
+    return DISPATCH(var_table).Access(name, scope, [fn, ctx](AVSValue& v) { return fn(v, ctx); });
+  }
+
+  bool __stdcall IsBuiltinOverridden(const char* name)
+  {
+    // the order of ScriptEnvironment::Lookup: function variable, then plugin and script functions,
+    // then the built-in ones. No autoload here: Lookup finds the built-in before it would autoload.
+    AVSValue v;
+    if (GetVarTry(name, &v) && v.IsFunction())
+      return true;
+    return core->PluginFunctionExists(name);
   }
 
 #undef DISPATCH
@@ -2634,7 +2683,7 @@ ScriptEnvironment::ScriptEnvironment()
   cacheMode(CACHE_DEFAULT)
 {
 #ifdef XP_TLS
-  if(dwTlsIndex == 0)
+  if(dwTlsIndex == TLS_OUT_OF_INDEXES)
     throw("ScriptEnvironment: TlsAlloc failed on DLL load");
 #endif
 
@@ -2912,7 +2961,7 @@ ScriptEnvironment::~ScriptEnvironment() {
 
 }
 
-void ScriptEnvironment::SetLogParams(const char* target, int level)
+void ScriptEnvironment::SetLogParams(const char* target, int level, bool utf8)
 {
   if (nullptr == target) {
     target = "stderr";
@@ -2929,9 +2978,20 @@ void ScriptEnvironment::SetLogParams(const char* target, int level)
   LogLevel = LOGLEVEL_NONE;
 
   if (!streqi(target, "stderr") && !streqi(target, "stdout")) {
-    LogFileStream.open(target, std::ofstream::out | std::ofstream::app);
+#ifdef AVS_WINDOWS
+    if (utf8)
+      LogFileStream.open(Utf8ToWideChar(target).get(), std::ofstream::out | std::ofstream::app);
+    else
+#endif
+      LogFileStream.open(target, std::ofstream::out | std::ofstream::app);
     if (LogFileStream.fail()) {
-      this->ThrowError("SetLogParams: Could not open file \"%s\" for writing.", target);
+#ifdef AVS_WINDOWS
+      // file names in messages are UTF-8 (as in Import, AviSource)
+      const std::string target_msg = utf8 ? std::string(target) : std::string(AnsiToUtf8(target).get());
+#else
+      const std::string target_msg = target;
+#endif
+      this->ThrowError("SetLogParams: Could not open file \"%s\" for writing.", target_msg.c_str());
       return;
     }
   }
@@ -5213,9 +5273,30 @@ static void ListArguments2(const char* name, const AVSValue* args, int& level, b
 }
 #endif
 
+// Index of the optional "[utf8]b" parameter in a signature (name case-insensitive, a single bool),
+// counted the same way as the named argument step of Invoke_; -1 if there is none.
+static int FindUtf8BoolParam(const char* param_types)
+{
+  int index = 0;
+  for (const char* p = param_types; *p; ++p) {
+    if (*p == '*' || *p == '+')
+      continue;
+    if (*p == '[') {
+      const char* q = strchr(p + 1, ']');
+      if (!q) break;
+      if (q - (p + 1) == 4 && !_strnicmp(p + 1, "utf8", 4) && q[1] == 'b' && q[2] != '*' && q[2] != '+')
+        return index;
+      p = q + 1; // the type character
+      if (!*p) break;
+    }
+    index++;
+  }
+  return -1;
+}
+
 bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
-  InternalEnvironment* env_thread, bool is_runtime)
+  InternalEnvironment* env_thread, bool is_runtime, int script_utf8)
 {
 
   const int args_names_count = (arg_names && args.IsArray()) ? args.ArraySize() : 0;
@@ -5565,6 +5646,23 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
 
   std::vector<AVSValue>(args3).shrink_to_fit();
 
+  // Step #5: a call written in a UTF-8 script (one that starts with a BOM): an optional [utf8]b
+  // parameter that the script did not pass gets true. Core and plugin functions read their
+  // strings (file names, text) as UTF-8 then. An explicit utf8=false still wins.
+  // Public Invoke calls (plugins) made during such a call get it as well: a wrapper (e.g. GRunT's
+  // WriteFile, which shadows the core one) passes the script's strings on. Hosts calling from outside
+  // a script (flag false) get no injection.
+  // Parsers made during the call (Eval, ScriptClip...) inherit the flag; public Invoke calls keep the
+  // current one (top level: false).
+  const bool call_utf8 = script_utf8 == InternalEnvironment::SCRIPT_UTF8_KEEP ? env_thread->GetScriptUtf8() : script_utf8 != 0;
+  if (call_utf8) {
+    const int utf8_index = FindUtf8BoolParam(f->param_types);
+    if (utf8_index >= 0 && utf8_index < (int)args3.size()
+      && !args3_really_filled[utf8_index] && !args3[utf8_index].Defined())
+      args3[utf8_index] = true;
+  }
+  ScriptUtf8Scope script_utf8_scope(call_utf8);
+
   // end of parameter matching and parsing
 
   if(is_runtime) {
@@ -5593,7 +5691,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   // Increment this variable when Invoke running
   // to prevent submitting job to threadpool
   // Healing mode #1 from Neo
-  ScopedCounter suppressThreadCount_(threadEnv->GetSuppressThreadCount());
+  ThreadCallState::ScopedInvokeLevel invoke_level;
 
   // chainedCtor is true if we are being constructed inside/by the
   // constructor of another filter. In that case we want MT protections
@@ -5731,7 +5829,8 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   auto call_envPreV11C = f->isPluginPreV11C ? threadEnv.get()->GetEnvPreV11C() : nullptr;
   // ... and we're finally ready to make the call
   std::unique_ptr<const FilterConstructor> funcCtor =
-    std::make_unique<const FilterConstructor>(call_env, call_env25, call_envPreV11C, f, &args2, &args3);
+    std::make_unique<const FilterConstructor>(call_env, call_env25, call_envPreV11C, f, &args2, &args3,
+      call_utf8);
   _RPT1(0, "ScriptEnvironment::Invoke after funcCtor make unique %s\r\n", name);
 
   // args2 and args3 are not valid after this point anymore
@@ -6019,6 +6118,12 @@ bool ScriptEnvironment::FunctionExists(const char* name)
   }
 
   return false;
+}
+
+bool ScriptEnvironment::PluginFunctionExists(const char* name)
+{
+  std::unique_lock<std::recursive_mutex> env_lock(plugin_mutex);
+  return plugin_manager->FunctionExists(name);
 }
 
 bool ScriptEnvironment::InternalFunctionExists(const char* name)

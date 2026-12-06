@@ -22,20 +22,28 @@ The most important changes since 3.7.6; details in the sections below.
 - Frame cache and Prefetch: AvsPmod bookmarks are cached again but even better (regression of 3.7.6), stepping back after playing
   no longer eats memory (#379), Prefetch follows any constant step (SelectEven, playing backward), random seeking is quicker,
   two filters reading one source a few frames apart (ScriptClip switching between a TDecimate and a ChangeFPS branch)
-  are cached again (regression of 3.7.6); Subtitle and Text on 4:2:0/4:2:2 no longer copy the frame (3.7.6 regression).
+  are cached again (regression of 3.7.6); Subtitle and Text on 4:2:0/4:2:2 no longer copy the frame (3.7.6 regression);
+  a clip made while another host thread draws a frame (AvsPmod Fast Clip) gets its caches (refresh froze for minutes).
 - Non-ASCII names on a non-UTF-8 code page work again: autoload of ``.avsi`` files (#462), ``LoadPlugin`` from a
   folder like ``C:\Videók\`` (regressions of 3.7.6); ``ScriptDir``/``ScriptName`` were cut on CJK and UTF-8 code pages.
 - Crash fixes: conversions to 32 bit float (AVX2) on narrow clips, closing a script with ``Prefetch``, YUVA to RGB on
-  aarch64, ``LoadPlugin("")``, Histogram ``audiolevels``, and more.
+  aarch64, ``LoadPlugin("")``, Histogram ``audiolevels``, TimeStretch with 17-32 audio channels, arrays past 32767
+  elements, and more.
 - Output changes (by design): chroma mask kernels of Overlay, Layer, Subtitle and Text on subsampled formats;
   32 bit float limited range levels and rounding now match ConvertBits; YUV <-> RGB to float is always calculated in float.
 - Same output on every CPU: several C vs SIMD vs NEON differences and random (unset) planes fixed.
 - NaN or infinite float parameters of the built-in filters are an error now.
 - New: ``_Range`` frame property (H.273 numbers, ``_ColorRange`` is its alias), ``AudioStats``, ``ListAutoloadedFunctions``.
+- New: indexed assignment of array elements, ``a[i] = v``, ``d["key"] = v``, ``a[] = v`` (append); reading ``a[i]`` and
+  ``a = ArraySet(a, ...)`` no longer copy the whole array: a read or set on 10 / 100 / 1000 elements took
+  5-6 / 14-20 / 95-157 µs, now 0.2 µs; ``ArraySize(a)`` copies nothing, ``a = ArraySort(a)`` sorts in place.
+- New: UTF-8 scripts with BOM: ``Import`` and ``Eval`` accept them, and their file names and texts are taken as UTF-8
+  without ``utf8=true``. See :ref:`script encoding <syntax-script-encoding>`.
 - Plugin authors: Linux/macOS core exports only the C API now, use ``AVS_PLUGIN_EXPORT`` with ``-fvisibility=hidden``;
   the C API loader moved from the installed headers to the ``FilterSDK/c_loader`` samples.
 - Windows packages: the default build is for Windows 10 and later, Windows 7 has its own ``_win7`` installer; the XP
-  installer installs its VC++ redistributable now (it never did); no ``DevIL.dll`` in the system folder any more.
+  installer installs its VC++ redistributable now (it never did); no ``DevIL.dll`` in the system folder any more;
+  every x86/x64 installer also comes without the bundled VC++ redistributable (``_no_vcredist``).
 
 Additions, changes
 ~~~~~~~~~~~~~~~~~~
@@ -51,6 +59,51 @@ Additions, changes
   0 auto (default), 1 C, 2 SSE2, 3 SSE4.1, 4 AVX (as 3), 5 AVX2, 6 AVX-512; aarch64: 1 C, any other value NEON. It
   replaces the debug parameters ``optAvx2`` and ``optSSE2``, which are removed (naming them is an error now):
   ``optSSE2=false`` -> ``opt=1``, ``optAvx2=false`` -> ``opt=3``. ``optSingleMode`` and ``optVectorC`` stay.
+- Arrays: indexed assignment ``a[12] = 3`` (same as ``a = ArraySet(a, 3, 12)``), ``a[1, 2] = v`` and ``a[1][2] = v``,
+  ``d["key"] = v`` (replace or append ``[key, v]``), mixed keys and indexes ``s["ch", "FR", 1] = v``, ``a[] = v`` and
+  ``a[1][] = v`` (append), ``global a[i] = v``. ``ArrayGet`` accepts mixed integer indexes and string keys, one per
+  level, so ``s["ch", "FR"]`` reads the same as ``s["ch"]["FR"]``.
+  Reading ``a[i]`` from a variable copies only the element (before: the whole array, then the element), and
+  ``a = ArraySet(a, ...)``, ``ArrayAdd``, ``ArrayIns``, ``ArrayDel`` with the same variable on both sides change the
+  stored array in place (before: about four whole-array copies). The results are the same as before; when a plugin
+  or script function replaces one of these functions, or the variable comes from another scope, the original call
+  runs. Per operation, before -> now (i7-11700):
+
+  ======================  ==============  ==============  ===============  ==================
+  operation               10 elements     100 elements    1000 elements    10000 elements
+  ======================  ==============  ==============  ===============  ==================
+  read ``a[i]``           5.4 -> 0.18 µs  14 -> 0.18 µs   95 -> 0.18 µs    940 -> 0.5 µs
+  set ``a[i] = v``        6.1 -> 0.2 µs   20 -> 0.2 µs    157 -> 0.2 µs    1600 -> below 2 µs
+  append ``a[] = v``      5.3 -> 0.23 µs  13 -> 0.6 µs    80 -> 3.5 µs     880 -> 30 µs
+  dictionary, n keys      18 -> 1.5 µs    134 -> 5.6 µs   1280 -> 51 µs
+  ``ArraySize(a)``        4.2 -> 0.16 µs  15 -> 0.2 µs    65 -> <1 µs      720 -> <1 µs
+  ``a = ArraySort(a)``    5.0 -> 0.4 µs   20 -> 4.4 µs    175 -> 63 µs     2400 -> 1350 µs
+  ======================  ==============  ==============  ===============  ==================
+
+  Append: the average while the array grows from 0 to n. 3 levels deep (100x10x10): 2.7 ms -> 0.4 µs.
+  ``ArraySize(a)`` and ``ArraySort(a)`` of a variable read the stored array (passing an array to a function copied
+  it about five times), and ``a = ArraySort(a)`` sorts it in place; ArraySort: shuffled integers, the rest is the sort.
+  See :doc:`Arrays <script_ref/script_ref_arrays>`.
+- UTF-8 scripts with BOM: a script file or text that starts with a UTF-8 BOM is a UTF-8 script. ``Import`` (before:
+  refused on Windows) and ``Eval`` (before: syntax error, also ``Import`` on Linux/macOS) skip the BOM. In such a script
+  an optional ``bool utf8`` parameter that the script did not pass gets ``true`` (``Import``, ``Exist``,
+  ``LoadPlugin``, ``AviSource``, ``WAVSource``, ``Subtitle``, ``Text``, ``MessageClip``..., plugins that declare one,
+  script functions), and ``ScriptName``/``ScriptFile``/``ScriptDir`` return the UTF-8 form. Texts evaluated from it
+  (``Eval``, ``ScriptClip``, ``ConditionalFilter``, ``WriteFile``...) are UTF-8 too; each imported file is decided by
+  its own BOM. A plugin function called from it that calls another function (e.g. GRunT's ``WriteFile``, which
+  replaces the core one) passes the ``utf8=true`` on. Scripts without BOM: unchanged. UTF-16/32 files are refused
+  with a clear message on every OS. See :ref:`script encoding <syntax-script-encoding>`.
+- New ``utf8`` parameter for every core function and bundled plugin that takes a file or folder name and had none:
+  :doc:`WriteFile, WriteFileIf, WriteFileStart, WriteFileEnd <corefilters/write>`,
+  :doc:`ConditionalReader <corefilters/conditionalreader>`, :doc:`Compare <corefilters/compare>` (``logfile``),
+  :doc:`SetLogParams <syntax/syntax_internal_functions_debug>`, ``SetWorkingDir``,
+  :doc:`ImageWriter <corefilters/imagewriter>`, :doc:`ImageReader, ImageSource, ImageSourceAnim <corefilters/imagesource>`,
+  :doc:`SuperEQ <corefilters/supereq>` (preset file), ``LoadVirtualdubPlugin``. The name is UTF-8 (Windows); ``true``
+  by default in a UTF-8 script with BOM, so e.g. ``WriteFile(ScriptDir() + "log.txt", ...)`` works there.
+  :doc:`DirectShowSource <corefilters/directshowsource>` applies its ``utf8`` to the ``logfile`` too. ImageSeq: DevIL
+  takes ANSI names only, a name outside the code page is read and written by ImageSeq and given to DevIL in memory.
+  ConditionalReader skips a UTF-8 BOM at the start of its file. File names in the error messages of these functions
+  (and of DirectShowSource) are UTF-8 now, also when the name was given in ANSI, as in ``Import`` and ``AviSource``.
 - Overlay, Layer, Subtitle, Text: chroma of subsampled formats: low-pass filter kernels instead of point samples.
   ``top_left`` on 4:2:0 (3x3), 4:2:2 and 4:4:0: ``[1 2 1]``. 4:1:1 and 4:1:0: ``[1 2 3 4 3 2 1]/16`` (co-sited) and
   ``[1 3 5 7 7 5 3 1]/32`` (centred) per axis, also instead of the centred box; 4:1:0 ``left``, ``bottom_left``,
@@ -80,8 +133,7 @@ Additions, changes
   bit-identical to a sequential read (it differed in 94% of the bytes).
 - Frame cache sizing: a cache grows when an evicted frame is requested again, but at most 32 slots in a row
   unless frames come back steadily (evicted at least twice) or the added slots are hit; it gives slots back when only
-  its front is used (down to 0 when it is never hit), and takes them back at once (shrinking less often from then on)
-  when they are needed again.
+  its front is used (down to 0 when it is never hit, never below the deepest slot that was ever hit).
   AvsPmod bookmarks (30 bookmarks on QTGMC: 138 ms per jump in 3.7.6, cached from the 3rd cycle on) and stepping
   back after playing (#379: 2.4 GB and still growing, now 410 MB) are both cached; encoding is unchanged or faster.
   When a cache grows to keep a frame, the caches below it do not grow for it; ``SetCacheMode(CACHE_OPTIMAL_SIZE)``
@@ -115,12 +167,17 @@ Build environment, Interface
   as the Windows DLL does (about 5000 symbols before). Hidden default symbol visibility, and on ELF platforms
   (Linux, BSD) also a linker version script generated from ``avisynth_c.h``. Plugins no longer get the core's ``BitBlt``,
   ``GetBitmapFont``, ``DrawString*``, ``UnQuote``, ``AVS_linkage`` etc. substituted for their own copies when a host
-  loads the core with ``RTLD_GLOBAL``.
+  loads the core with ``RTLD_GLOBAL``. The type_info of ``AvisynthError`` and ``IScriptEnvironment::NotFound`` stays
+  exported (new macro ``AVS_EXCEPTION_EXPORT``): with libc++ (macOS, Linux clang) a host's or plugin's ``catch``
+  matches them by address.
 - New macro ``AVS_PLUGIN_EXPORT`` (``avs/capi.h``) for plugin entry points: ``__declspec(dllexport)`` on Windows,
   default symbol visibility on POSIX, for plugins built with ``-fvisibility=hidden``. ``AVSC_EXPORT`` of C plugins
   does the same. See :ref:`Exporting the plugin entry point <cplusplus_plugin_export>`.
 - Interface version 14.1 (``AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION`` 1), no API change: it marks the ``_Range`` /
   ``_ColorRange`` alias. C API loader: new ``has_at_least_v14_1``.
+- Interface version 14.2 (``AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION`` 2), no API change: it marks UTF-8 scripts with BOM,
+  so a host can check before it passes a BOM text to ``Eval``. C API loader: new ``has_at_least_v14_2``.
+  See :doc:`What's new in the API <FilterSDK/FilterSDK>`.
 - C API loader moved from the installed headers to the ``FilterSDK/c_loader`` samples (source: ``distrib/``).
   Copy the chosen loader and ``avisynth_c_loader_common.h`` into your project.
   CMake location: ``share/doc/avisynth/examples/c_loader``.
@@ -162,6 +219,15 @@ the output of the different CPU paths, then analysed and fixed with AI tools. So
 
 Bugs in normal use
 ^^^^^^^^^^^^^^^^^^
+- Fix: a clip made on one host thread while another host thread was inside a frame request (AvsPmod editing a
+  script while a frame was still being drawn) got no frame caches at all: the frames read by its filter
+  constructors were recalculated over and over, the refresh did not return for minutes, and playback stayed slow
+  afterwards. Threads not started by AviSynth shared one set of per-thread counters, so the new clip counted as
+  made from inside a frame request (like ``ScriptClip``). Existed since 3.6.0.
+- Fix: a script opened by ``AviSource`` (``AviSource("x.avs")``) failed with "Not supported frame data transfer"
+  under a ``Prefetch`` in the outer script, when the opened script had ``ColorBars``, ``BlankClip``, ``MessageClip``
+  or an explicit ``OnCPU``. The CPU devices of the two environments are now taken as the same device.
+  Existed since 3.6.0.
 - Fix: Prefetch locked only to step +1 from a cold start: SelectEven/SelectEvery after Prefetch, playing backward or
   a GUI stepping by 2 kept prefetching the next frames, which nobody asked for. Any constant step locks now
   (step 2: 30% quicker, step 4 and backward about 45% on QTGMC). Existed since AviSynth+ MT (2014).
@@ -224,6 +290,9 @@ Bugs in normal use
   autoload folders were not expanded, ``ListAutoloadDirs`` showed ``<current folder>\USER_CLASSIC_PLUGINS\`` instead of
   e.g. the ``plugins64`` folder. ARM64 now reads them from ``PluginDir2_5`` as x86/x64 MSVC builds do (the ARM64
   installer sets it); GCC builds have no classic plugin folder, the macros are removed. Existed since 3.7.4.
+- Fix: Linux/macOS/BSD: ``ListAutoloadDirs`` listed the system plugin folder twice (and autoload scanned it twice)
+  when an ``LD_LIBRARY_PATH`` entry was the core's install folder. ``AddAutoloadDir`` now keeps a folder only once:
+  added again at the end it is ignored, with ``toFront=true`` it is moved to the front. Existed since 3.7.4.
 - Fix: non-Intel builds (aarch64): crash in YUV with alpha to RGB when the bit depth changes, e.g. ``ConvertToRGB32`` from
   10-16 bit or 32 bit float YUVA, or ``ConvertToPlanarRGBA(bits=8)``. Existed since 3.7.6.
 - Fix: YUV to planar RGB (and RGB to YUV/Y) conversion from 8-16 bit to 32 bit float, AVX2: memory
@@ -301,6 +370,8 @@ Bugs in normal use
   before them. Now ``MT_NICE_FILTER``, locking only the expressions, log file and running totals. Frames come out
   in order under Prefetch, before and now; the log lines are the same, their order under Prefetch varies as before.
   1280x720 Expr chain, ``Prefetch(8)``: 7 -> 1.8 ms per frame. Existed since 3.6.0 (WriteFile), 3.4.0 (Compare).
+- Fix: WriteFileEnd ignored ``local``: it always used ``local=true``, the given value went to the internal flush
+  setting. Existed since 3.6.0.
 
 Accuracy: rounding, limited range levels
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -378,6 +449,13 @@ Crash or hang on unusual parameters or input
 Some were found by AddressSanitizer (ASan) builds: memory access outside the frame or the buffer, division by zero, endless
 loop. Most need an unusual parameter or input.
 
+- Fix: ``ArrayAdd``, ``ArrayIns`` and ``ArraySet`` with a new dictionary key past 32767 elements stored a negative
+  array size (the size is a 16 bit number): crash at the next use. Now an error: "the array size limit (32767) is
+  reached". Existed since 3.6.0.
+- Fix: TimeStretch with 17-32 audio channels crashed the host (any ``tempo``, ``rate`` or ``pitch``, unless
+  ``aa=0``): SoundTouch's anti-alias filter wrote past a stack buffer of 16 channels. Fixed upstream in
+  SoundTouch 2.4.1, which the release builds use now. More than 32 channels (the SoundTouch limit): a clear
+  error at the start. Existed since 3.7.4.
 - Fix: SSRC: a request of more than 2^31 samples (all channels) overflowed an ``int`` count; requests are split
   into one-second pieces now. After an error in the source audio SSRC restarts cleanly on the next request.
   Existed since 2003.
@@ -497,6 +575,10 @@ Optimizations
 
 Documentation
 ~~~~~~~~~~~~~
+- ``LoadVFAPIPlugin`` (VFAPI/TMPGEnc import plugins, e.g. QTReader) is marked as removed everywhere: it is not part of
+  AviSynth+. :doc:`Syntax <syntax/syntax>`, :doc:`Plugins <syntax/syntax_plugins>`,
+  :doc:`Importing media <advancedtopics/importing_media>`, :doc:`Loading clips FAQ <faq/faq_loading_clips>`,
+  :doc:`FAQ <faq/faq>`.
 - New: :doc:`Full Windows release build (make_release.bat) <contributing/release_full_build>`: the release
   installers, files-only pack, PDB files and checksums in one run, with all dependencies (DevIL and its image
   libraries, SoundTouch, the DirectShow base classes) built from pinned sources; version bump and tagging order.
@@ -519,6 +601,16 @@ Documentation
   SHA-256 list. Fix: ``-Stages a,b`` / ``-Variants a,b`` through ``make_release.bat`` arrived as one name.
 - :doc:`Resize <corefilters/resize>`: ``UserDefined2Resize`` links the external tool SincDownsizeCoeffs
   (by DTL), which computes ``b``, ``c`` and ``s`` from the downsize ratio and the overshoot of the source.
+- New: :ref:`Script encoding (UTF-8 with BOM) <syntax-script-encoding>` in the syntax page: what a BOM script
+  changes, before/after tables, notes for hosts and plugin authors. Updated for it:
+  :doc:`Import <corefilters/import>`, :doc:`Eval and Import <syntax/syntax_internal_functions_control>`,
+  :doc:`ScriptName, ScriptFile, ScriptDir <syntax/syntax_internal_functions_script>` (the ``Utf8`` variants are
+  documented now), :doc:`API V14.2 <FilterSDK/FilterSDK>` and the :doc:`C API loader <FilterSDK/C_api>`
+  (``has_at_least_v14_2``), :doc:`WriteFile <corefilters/write>` (``utf8``, and ``local``, documented now),
+  :doc:`ConditionalReader <corefilters/conditionalreader>` (``utf8``, ``local``), the ``utf8`` parameter of
+  :doc:`Compare <corefilters/compare>`, :doc:`SetLogParams <syntax/syntax_internal_functions_debug>`,
+  :doc:`ImageWriter <corefilters/imagewriter>`, :doc:`ImageSource <corefilters/imagesource>`,
+  :doc:`SuperEQ <corefilters/supereq>` and :doc:`DirectShowSource <corefilters/directshowsource>` (``logfile``).
 
 Please report bugs at `github AviSynthPlus page`_ - or - `Doom9's AviSynth+
 forum`_
