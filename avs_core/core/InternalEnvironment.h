@@ -7,6 +7,7 @@
 #include <memory>
 #include "function.h"
 #include "CompatEnvironment.h"
+#include "ThreadCallState.h"
 
 class ClipDataStore;
 class BitmapFont;
@@ -248,7 +249,7 @@ public:
   virtual MtMode __stdcall GetFilterMTMode(const Function* filter, bool* is_forced) const = 0; // If filter is "", gets the default MT mode
   virtual ClipDataStore* __stdcall ClipData(IClip *clip) = 0;
   virtual MtMode __stdcall GetDefaultMtMode() const = 0;
-  virtual void __stdcall SetLogParams(const char *target, int level) = 0;
+  virtual void __stdcall SetLogParams(const char *target, int level, bool utf8) = 0; // utf8: target file name (Windows)
   virtual void LogMsg(int level, const char* fmt, ...) = 0;
   virtual void __stdcall LogMsg_valist(int level, const char* fmt, va_list va) = 0;
   virtual void LogMsgOnce(const OneTimeLogTicket &ticket, int level, const char* fmt, ...) = 0;
@@ -342,7 +343,8 @@ public:
   // Nekopanda: new cache control mechanism
   virtual void __stdcall SetCacheMode(CacheMode mode) = 0;
   virtual CacheMode __stdcall GetCacheMode() = 0;
-	virtual bool& __stdcall GetSupressCaching() = 0;
+  virtual bool __stdcall GetSupressCaching() = 0; // calling thread, see ThreadCallState.h
+  virtual void __stdcall SetSupressCaching(bool suppress) = 0;
 
   // useful to detect chainedCtor
   virtual size_t __stdcall GetInvokeStackSize() = 0;
@@ -350,16 +352,45 @@ public:
   virtual void __stdcall SetDeviceOpt(DeviceOpt mode, int val) = 0;
 
   virtual void __stdcall UpdateFunctionExports(const char* funcName, const char* funcParams, const char *exportVar) = 0;
+  // script_utf8: 1 = the call is written in a UTF-8 script (one that starts with a BOM): unfilled [utf8]b
+  // parameters get true. 0 = written in a script without BOM. Both set the per-thread flag
+  // (GetScriptUtf8) for the duration of the call; parsers made during the call inherit it.
+  // SCRIPT_UTF8_KEEP (the public Invoke versions, plugin calls): the flag stays as it is, and unfilled [utf8]b
+  // parameters get true while it is set, so a plugin that wraps a core filter (GRunT's ScriptClip, WriteFile)
+  // passes it on. Hosts calling from outside a script: the flag is false.
+  enum { SCRIPT_UTF8_KEEP = -1 };
   virtual bool __stdcall Invoke_(AVSValue *result, const AVSValue& implicit_last,
-    const char* name, const Function *f, const AVSValue& args, const char* const* arg_names) = 0;
+    const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
+    int script_utf8 = SCRIPT_UTF8_KEEP) = 0;
 
   virtual InternalEnvironment* __stdcall NewThreadScriptEnvironment(int thread_id) = 0;
 
 	// per thread data access
 	virtual int __stdcall GetThreadId() = 0;
-	virtual int& __stdcall GetFrameRecursiveCount() = 0;
-	virtual int& __stdcall GetSuppressThreadCount() = 0;
+	virtual int __stdcall GetFrameRecursiveCount() = 0; // these three: calling OS thread, see ThreadCallState.h
+	virtual int __stdcall GetSuppressThreadCount() = 0;
+	virtual bool __stdcall GetScriptUtf8() = 0; // see Invoke_
 	virtual FilterGraphNode*& GetCurrentGraphNode() = 0;
+
+  // Script array element access in place (parser: a[i] reads, a[i] = v, a = ArraySet(a, ...)).
+  // Calls fn(stored value, ctx) under the variable table lock; scope: VarTable::ACCESS_READ/LOCAL/GLOBAL.
+  // Returns -1 if the variable is not found in that scope, else what fn returns.
+  // fn must not throw and must not call the environment (ThrowError and SaveString lock the same mutex).
+  typedef int (*VarAccessFn)(AVSValue& var, void* ctx);
+  virtual int __stdcall VarAccess(const char* name, int scope, VarAccessFn fn, void* ctx) = 0;
+  // true if a call by this name may not reach the built-in function: a function value in a variable,
+  // or a plugin or script function of the same name exists
+  virtual bool __stdcall IsBuiltinOverridden(const char* name) = 0;
+};
+
+// Sets the per-thread "called from a UTF-8 script" flag (GetScriptUtf8) for the duration of a call.
+class ScriptUtf8Scope {
+  const bool saved;
+public:
+  explicit ScriptUtf8Scope(bool value) : saved(ThreadCallState::ScriptUtf8()) { ThreadCallState::SetScriptUtf8(value); }
+  ~ScriptUtf8Scope() { ThreadCallState::SetScriptUtf8(saved); }
+  ScriptUtf8Scope(const ScriptUtf8Scope&) = delete;
+  ScriptUtf8Scope& operator=(const ScriptUtf8Scope&) = delete;
 };
 
 struct InternalEnvironmentDeleter {

@@ -9,9 +9,31 @@ For online documentation check https://avisynthplus.readthedocs.io/en/latest/
 Actual:
 https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/changelist377.html
 
+20261205 3.7.6.r5111 (pre 3.7.7)
+--------------------------------
+All changes since r5092, in short (details: "3.7.7 development" below):
+- AvsPmod (Fast Clip, gispos, doom9 p=2053182): a clip made on one host thread while another host thread was inside
+  a frame request got no frame caches: the refresh did not return for minutes and playback stayed slow. The
+  per-call state is kept per OS thread now (existed since 3.6.0).
+- Frame cache: a branch used for a few seconds keeps its source frames while another branch runs alone for minutes
+  (ScriptClip switching TDecimate / ChangeFPS, doom9 p=2053179): clip2 after 60 s of clip1 18-20 -> 4.5 ms per frame.
+- Arrays: indexed assignment a[i] = v, a[i, j] = v, d["key"] = v, a[] = v (append), global g[i] = v; reads and the
+  ArraySet family no longer copy the whole array. Per operation, before -> now, 10 / 100 / 1000 elements:
+  read 5.4 / 14 / 95 us -> 0.2 us, set 6 / 20 / 157 us -> 0.2 us, append 5 / 13 / 80 us -> 0.2 / 0.6 / 3.5 us.
+  ArraySize(a) copies nothing (4 / 15 / 65 us -> below 1 us), a = ArraySort(a) sorts in place.
+  More than 32767 elements: an error instead of a crash (since 3.6.0).
+- UTF-8 scripts with BOM: Import and Eval accept them, and file names and texts in them are UTF-8 without
+  utf8=true; a utf8 parameter for every core function and bundled plugin that takes a file name. Interface 14.2.
+- Fixes: AviSource("x.avs") under Prefetch ("Not supported frame data transfer" with OnCPU in the opened script);
+  TimeStretch with 17-32 audio channels crashed (SoundTouch 2.4.1, since 3.7.4); WriteFileEnd ignored "local";
+  AddAutoloadDir kept a folder twice; macOS/Linux hosts built with libc++ can catch AvisynthError and NotFound
+  again (missed since r5024 exports only the C API).
+- Windows installers: each x86/x64 installer has a _no_vcredist twin without the VC++ redistributable (install it
+  yourself; links in the release notes). ImageSeq's DevIL chain: xz 5.8.5, libdeflate 1.27 (XP: 1.25).
+
 20261201 3.7.6.r5092 (pre 3.7.7)
 --------------------------------
-TL;DR, the most important changes since r5024 (details below):
+TL;DR, the most important changes since r5024 (details: "3.7.7 development" below):
 - Expr, new JIT code generators:
   - aarch64 (Linux, Windows on ARM64, macOS): NEON JIT instead of the C interpreter, for everything
     the x86 JIT handles; 4-9x faster for simple expressions, 12-35x for relative pixel kernels (Raspberry Pi 5).
@@ -49,7 +71,7 @@ TL;DR, the most important changes since r5024 (details below):
 
 20261123 3.7.6.r5024 (pre 3.7.7)
 --------------------------------
-TL;DR, the most important changes since 3.7.6 (details below):
+TL;DR, the most important changes since 3.7.6 (details: "3.7.7 development" below):
 - Frame cache and Prefetch: AvsPmod bookmarks are cached again (regression of 3.7.6), stepping back after playing
   no longer eats memory (#379), Prefetch follows any constant step (SelectEven, playing backward), random seeking
   is quicker.
@@ -67,6 +89,10 @@ TL;DR, the most important changes since 3.7.6 (details below):
   the C API loader moved from the installed headers to the FilterSDK/c_loader samples.
 - Windows packages: the default build is for Windows 10 and later, Windows 7 has its own _win7 installer; the XP
   installer installs its VC++ redistributable now (it never did); no DevIL.dll in the system folder any more.
+
+3.7.7 development (r5024 and later): additions, changes, bugfixes
+-----------------------------------------------------------------
+Every change of the 3.7.7 pre-releases in detail, in one place (the short lists above say which build has what).
 
 Additions, changes:
 - Expr, x64, AVX-512 (F, CD, BW, DQ, VL: SetMaxCPU level avx512base): the JIT code uses zmm registers, 16 pixels per
@@ -142,6 +168,120 @@ Additions, changes:
   found neither of them named, nor used by position (after the string parameters a positional value only
   gets through after Undefined()). optSingleMode and optVectorC stay.
   Checked: the 3183 x 7 case Expr corpus gives the same output with opt as with the old switches.
+- Arrays: indexed assignment of elements, and element reads and the ArraySet family without whole-array copies.
+  New syntax:
+    a[12] = 3                    same as a = ArraySet(a, 3, 12)
+    a[1, 2] = 3, a[1][2] = 3     same as a = ArraySet(a, 3, 1, 2)
+    d["key"] = 3                 same as d = ArraySet(d, 3, "key"): replace the pair, or append ["key", 3]
+    s["ch", "FR", "peak"] = 0.5  string keys and integer indexes mixed, one per level; a missing key at an
+                                 earlier level is an error
+    a[] = 3, a[1][] = 3          append, same as a = ArrayAdd(a, 3) and a = ArrayAdd(a, 3, 1)
+    global g[0] = 3              same as global g = ArraySet(g, 3, 0)
+  An integer index out of range is an error. The right side is evaluated first, then the indexes, then the
+  variable is changed, so a[0] = a and a[2, 3] = a[3] work (the right side is a copy). Inside a function a
+  variable that exists only globally is copied to a local one, as a = ArraySet(a, ...) does.
+  ArrayGet: new signature with mixed integer indexes and string keys, one per level: s["ch", "FR"] is the same
+  as s["ch"]["FR"] (before: "Invalid arguments to function 'ArrayGet'"); a missing key at the last level gives
+  Undefined, at an earlier level it is an error. ArrayGet walks the levels by reference, it copies the result only.
+  Speed: arrays are values (deep copied on every copy), and before, reading a[i] copied the whole array (the
+  variable reference) before ArrayGet picked the element; a = ArraySet(a, v, i) copied it about four times. Loops
+  over arrays were quadratic, which hurts most in per-frame ScriptClip scripts. Now:
+  - a[i], a[i, j], d["key"] read from a variable copy the element only.
+  - a[i] = v and the other forms above change the stored array in place.
+  - a = ArraySet(a, ...), a = ArrayAdd(a, ...), a = ArrayIns(a, ...), a = ArrayDel(a, ...) (also a = a.ArraySet(...)
+    and global g = ArraySet(g, ...)), with the same variable on both sides, are done in place as well when the
+    arguments fit the built-in function and the variable is in the scope the result is stored to; otherwise
+    the original call runs (same result and error messages as before). Add, insert and delete reallocate one
+    level and move its elements instead of copying them.
+  - ArraySize(a) and ArraySort(a) of a variable (also a.ArraySize()) read the stored array: ArraySize copies
+    nothing, ArraySort only its result. Passing an array to a function copied it about five times (the variable
+    read, the argument list, Invoke), so even ArraySize was O(n): while (i < ArraySize(a)) over 10000 elements
+    spent about 7 s in ArraySize alone. a = ArraySort(a) (also global g = ArraySort(g)) sorts the stored array in
+    place: the elements are moved to their places, nothing is copied. The order is the one of ArraySort (same
+    code, ArraySortOrder); mixed types, a non-array or a non-variable run the original call (same messages).
+  The stored array has no other owner (every copy is a deep copy), so the in-place change is visible only through
+  the variable; global variables are changed under the variable table lock (ScriptClip under Prefetch).
+  A plugin or script function named ArrayGet, ArraySet, ArrayAdd, ArrayIns, ArrayDel, ArraySize or ArraySort, or a
+  function value in a variable of that name, turns the in-place path off for that name: the original call runs.
+  One difference: a = ArraySet(a, f(), i) read a before calling f(), now after; it matters only if f() changes a.
+  x64 MSVC, per operation, before -> now (us = microseconds; a before-value grows with the array size, as the
+  whole array was copied; append: the average while the array grows from 0 to n):
+                                       n = 10          n = 100         n = 1000         n = 10000
+    y = a[i]                           5.4 -> 0.18 us   14 -> 0.18 us    95 -> 0.18 us   940 -> 0.5 us
+    a = ArraySet(a, v, i) / a[i] = v   6.1 -> 0.2 us    20 -> 0.2 us    157 -> 0.2 us   1600 -> below 2 us
+    a = ArrayAdd(a, v) / a[] = v       5.3 -> 0.23 us   13 -> 0.6 us     80 -> 3.5 us    880 -> 30 us
+    d = ArraySet(d, v, "key"), n keys   18 -> 1.5 us   134 -> 5.6 us   1280 -> 51 us     (linear key search remains)
+    ArraySize(a)                       4.2 -> 0.16 us   15 -> 0.2 us     65 -> <1 us     720 -> <1 us
+    b = ArraySort(a), shuffled ints    5.1 -> 0.8 us    23 -> 8 us      165 -> 87 us    2500 -> 1700 us
+    a = ArraySort(a), shuffled ints    5.0 -> 0.4 us    20 -> 4.4 us    175 -> 63 us    2400 -> 1350 us
+    a = ArraySet(a, v, i, j, k), 100x10x10 elements: 2.7 ms -> 0.4 us
+  So a loop over 1000 elements reading and setting each one took about 0.25 s before, now 0.4 ms. What remains of
+  ArraySort is the sort itself.
+- UTF-8 scripts with BOM: a script file or text that starts with a UTF-8 BOM (EF BB BF) is a UTF-8 script.
+  Before, Import refused it on Windows ("UTF-8 source files with BOM are not supported, re-save script with ANSI
+  or UTF8 w/o BOM encoding!"); on Linux/macOS, and in Eval on every OS, the BOM was a syntax error (non-ASCII byte
+  0xEF). Now:
+  - Import and Eval accept the BOM (only at the very start of the text) and skip it. This also covers a host that
+    passes the script text to Eval (C++ Invoke, C avs_invoke): a script editor can put a BOM in front of the UTF-8
+    text instead of converting it to ANSI, where characters outside the code page are lost.
+  - In a UTF-8 script, a call of a function with an optional bool "utf8" parameter that the script did not pass
+    gets utf8=true. Core: Import, Exist, LoadPlugin (LoadCPlugin, Load_Stdcall_Plugin), AviSource, AVIFileSource,
+    OpenDMLSource, SegmentedAVISource, WAVSource, MessageClip, Subtitle, Text, AddAutoloadDir, ListAutoloadDirs,
+    ListAutoloadedFunctions, DumpFilterGraph; plugins that declare one (DirectShowSource, ffms2, VSFilterMod; for
+    them it means the same: the file name or text is UTF-8), and script functions with a bool "utf8" parameter.
+    An explicit utf8=false wins.
+  - ScriptName(), ScriptFile(), ScriptDir() return the UTF-8 form there (as ScriptNameUtf8() etc.), so
+    ScriptDir() + "clip.avi" stays one encoding.
+  - The flag belongs to the text where a call is written: functions defined in a UTF-8 .avsi keep it wherever they
+    are called from. Text evaluated from a UTF-8 script inherits it: Eval("..."), Assert("..."), and ScriptClip,
+    FrameEvaluate, ConditionalFilter, ConditionalSelect and WriteFile expressions, also at frame time and under
+    Prefetch (the filters store the flag; MT_MULTI_INSTANCE copies get it as well). A plugin that wraps a core
+    filter through env->Invoke (GRunT's ScriptClip) passes it on. Import: each file is decided by its own BOM.
+  - A plugin function called from a UTF-8 script that calls another function through env->Invoke passes the
+    utf8=true on: the called function's unfilled "utf8" parameter gets true as well. Example: GRunT (often in
+    plugins64+) replaces WriteFile; a plain WriteFile(...) call with implicit last finds GRunT's, which calls the
+    core WriteFile with the script's file name. Hosts calling from outside a script get no injection.
+  - New "utf8" parameter (last parameter, default false: unchanged for existing scripts) for every core function
+    and bundled plugin that takes a file or folder name and had none: WriteFile, WriteFileIf, WriteFileStart,
+    WriteFileEnd, ConditionalReader, Compare (logfile), SetLogParams, SetWorkingDir, ImageWriter, ImageReader,
+    ImageSource, ImageSourceAnim, SuperEQ (preset file), LoadVirtualdubPlugin. The name is UTF-8 (Windows: the
+    wide API: GetFullPathNameW, _wfopen, SetCurrentDirectoryW, LoadLibraryW). True by default in a UTF-8 script,
+    so WriteFile(ScriptDir() + "log.txt", ...) works there for any folder name; before, a BOM script failed there
+    even with a folder name inside the code page, as ScriptDir() is UTF-8 in it. DirectShowSource applies its
+    existing utf8 to the logfile name too. The file content is not converted: WriteFile writes the string bytes,
+    ConditionalReader reads them back the same way. ConditionalReader skips a UTF-8 BOM at the start of its file
+    (an editor may save one; before: "Type was not defined").
+    ImageSeq: DevIL takes ANSI names only (ILstring is char). A UTF-8 name that the code page holds is converted
+    and goes the old way; otherwise ImageSeq reads the file and gives it to DevIL in memory (ilLoadL, type from the
+    extension, else from the content), or DevIL saves to memory (ilSaveL) and ImageSeq writes the file; no FILE*
+    crosses into DevIL.dll. Types h, pal and mng cannot be saved this way. The internal EBMP reader/writer opens
+    wide names directly. Messages on the frame (info=true) use ApplyMessageEx with utf8 (interface V12 cores).
+    Checked: no other core function or bundled plugin opens a name given by the script with an ANSI API.
+    Error messages: the file name in them is UTF-8, also when it was given in ANSI (utf8=false: converted), as Import
+    and AviSource did already: WriteFile, ConditionalReader, SetLogParams, ImageSeq (also the info=true texts on the
+    frame: ApplyMessageEx with utf8 on interface V12 cores, else converted to ANSI), LoadVirtualdubPlugin, and
+    DirectShowSource (file, GRF and logfile names; its ANSI system error text is converted too). Before, an ANSI
+    name went into the message as it was.
+    VFAPIFilter (LoadVFAPIPlugin) is not built and was left as it is.
+  - Scripts without BOM: unchanged (Windows: strings are ANSI unless a function gets utf8=true). Linux/macOS: only
+    the BOM is new, everything is UTF-8 there already.
+  - Import refuses UTF-16 and UTF-32 files with a clear message on every OS (Linux/macOS: before, a syntax error;
+    UTF-32 BE: before, an empty script, silently).
+  Strings stay byte strings (StrLen etc. count bytes). Plugins without a utf8 parameter get the UTF-8 bytes; on
+  Windows those that read names as ANSI fail with non-ASCII characters, as with a UTF-8 script without BOM.
+  Tested on Windows (code page 1250, CJK folder and file names) through the C API (Import, Eval,
+  nested Eval/Assert, per-file Import both ways, ScriptDir, bare function names, AddAutoloadDir/ListAutoloadDirs,
+  ScriptClip with and without Prefetch with GRunT loaded, FrameEvaluate, ConditionalSelect, WriteFile,
+  Subtitle text, script function utf8 parameter, explicit utf8=false, error line after the BOM, BOM in the middle,
+  UTF-16/32 files; WriteFile/WriteFileStart/WriteFileEnd to a CJK path and ConditionalReader reading it back,
+  WriteFile(ScriptDir() + name) in a CJK and in a code page folder, with and without BOM, through GRunT's
+  WriteFile; ConditionalReader file with BOM): 41 cases. utf8 parameters (BOM script, CJK and code page folder,
+  and without BOM as before): ImageWriter png/ebmp/jpg/raw, ImageSource png/ebmp/jpg back (pixel values checked),
+  static image, missing file message, SetLogParams + LogMsg, SetWorkingDir + relative Exist, Compare logfile,
+  SuperEQ preset (applied: about 10x quieter), LoadVirtualdubPlugin opening the module, DirectShowSource logfile:
+  50 cases. Linux x64 (WSL, GCC): BOM Eval/Import, UTF-16 error, error line; ImageSeq compiles with MSVC, MinGW
+  GCC, llvm-mingw clang and Linux GCC.
+  Docs: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/syntax/syntax.html#syntax-script-encoding
 - Expr JIT internals: the single and dual register code paths (SSE2, AVX2) are one lane generic code; the last pixel
   group of a row is right-aligned (overlapping the previous one) instead of a masked partial group; unaligned input
   and output access. JIT output identical.
@@ -227,10 +367,14 @@ Additions, changes:
     playing (#379), Bob/Merge mixes (#270). Their added slots are never hit.
   - Shrink: over a window of max(64, 4 x capacity) misses the deepest hit position is noted; if all hits came from
     the front (deepest + 8 < capacity), up to a quarter of the slots is given back. A window without any hit
-    shrinks below that slack, down to 0.
-  - The first request for an evicted frame after a shrink restores the size from before the shrink at once and
-    doubles that cache's shrink window (up to 64x). A script alternating between branches every few seconds does
-    not pay the regrowth again at every switch (one recalculation per slot, a backward seek for a source filter).
+    shrinks below that slack, down to 0. A shrink never goes below the deepest slot that has ever served a hit:
+    a branch used for a few seconds keeps its slots while the other branch runs alone, for seconds or minutes, and
+    does not pay the regrowth again at every switch (one recalculation per slot, a backward seek for a source
+    filter). ScriptClip
+    with clip2 (ChangeFPS) for 5 s after every 60 s of clip1 (TDecimate), 1080p H.264 LWLibav (doom9 p=2053179):
+    the first 120 frames after each switch 18-20 ms/frame (a 1.9 s backward seek), now 4.5 ms like the rest;
+    worst frame 196 -> 54 ms, memory unchanged. Slots that were only added and never hit (#270, #379, a slot
+    from a frame-0 read) still go; the cache test cases (#270, #379, bookmarks, Prefetch) are unchanged.
   - When a cache grows to keep a frame, the caches below it in the same request do not grow for it. They still store
     it at their current size (CACHE_FAST_START, default), or do not store it (SetCacheMode(CACHE_OPTIMAL_SIZE)).
     From 3.6.1 to 3.7.6 CACHE_OPTIMAL_SIZE stopped the storing only after a growth and CACHE_FAST_START let the
@@ -312,6 +456,13 @@ Build environment:
   <name>_macOS_10.15+_universal-filesonly.tar.xz (one architecture: _macOS_11.0+_arm64 / _macOS_10.15+_x86_64);
   installer: <name>_macOS_10.15+_universal.pkg; both in <name>-SHA256SUMS.txt. The Windows packs and
   installers are made only when Windows variants are built (a macOS-only run needs no Inno Setup).
+- New: make_release.bat -VcRedist both|redistonly|noredistonly (default both): every x86/x64 Windows installer
+  also as <name>_no_vcredist<suffix>.exe, without the bundled VC++ redistributable (XP installer 33.3 -> 13.6 MB),
+  with <name>-release-notes-vcredist.md: the runtime each one needs (Windows 10/11, Windows 7: 14.44, XP: 14.27 or
+  14.28) and its download links. ARM64 and macOS packages are not affected.
+- make_release.bat: DEPS_BUILD=auto rebuilds a dependency chain when a pinned tag moved (before: only commit pins
+  were compared); stage "upstream" (also at the start of deps) reports newer upstream releases, report only.
+  Pins: xz 5.8.5, libdeflate 1.27 (XP stays at 1.25); SoundTouch 2.4.1.
 - Fix: make_release.bat -Stages a,b / -Variants a,b: powershell -File passed the comma list as one string, so
   "unknown variant 'a,b'"; the lists are split now. The documented "-Variants x64-v145,arm64" did not work
   through the .bat before.
@@ -324,9 +475,25 @@ Build environment:
 - Fix: MinGW/llvm-mingw builds (Windows ARM64, GCC x86/x64) had no version resource in AviSynth.dll, so the
   File and Product version showed n/a. The resource is now compiled for MinGW too, as it is for MSVC. Its copyright
   sign is written as (C), because llvm-rc rejects the cp1252 character. Existed since 3.4.0.
+- Linux/macOS/BSD: the core exports only the C API (avs_*) and CreateScriptEnvironment / CreateScriptEnvironment2,
+  as the Windows DLL does (about 5000 symbols before). Hidden default symbol visibility; on ELF platforms (Linux,
+  BSD) also a linker version script generated from avisynth_c.h. Plugins no longer get the core's BitBlt,
+  GetBitmapFont, DrawString*, UnQuote, AVS_linkage etc. substituted for their own copies when a host loads the core
+  with RTLD_GLOBAL.
+  The type_info of the exception classes thrown across the boundary, AvisynthError and IScriptEnvironment::NotFound,
+  stays exported: new macro AVS_EXCEPTION_EXPORT (avs/capi.h, default visibility on POSIX) on both classes, and
+  their _ZTI/_ZTS symbols in the version script. libc++abi (macOS, Linux clang with libc++) matches a catch by
+  type_info address, so with a hidden copy in the core a host's catch (IScriptEnvironment::NotFound) or
+  catch (AvisynthError&) did not match and the exception ended in catch (...). libstdc++ (GCC) compares the names,
+  so GCC builds were not affected. Tested: Linux x64 clang 21 + libc++, core and C++ host: NotFound from Invoke,
+  AvisynthError from ThrowError and from a script error, 0/3 caught before, 3/3 now. Found by AVSMeter's macOS test.
 - Interface version 14.1: AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 1 (avisynth.h, avisynth_c.h), no API change.
   It marks the _Range / _ColorRange alias, so a plugin can check whether the AviSynth it runs on understands
   _Range (before, only _ColorRange): AEP_INTERFACE_VERSION > 14, or 14 with AEP_INTERFACE_BUGFIX >= 1.
+- Interface version 14.2: AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 2, no API change. It marks UTF-8 scripts with
+  BOM, so a host can check before it puts a BOM in front of the text it passes to Eval (older versions refuse it):
+  AEP_INTERFACE_VERSION > 14, or 14 with AEP_INTERFACE_BUGFIX >= 2. C API loader: new has_at_least_v14_2.
+  See https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/FilterSDK/FilterSDK.html#what-s-new-in-the-api-v14
 - C API loader moved from the installed headers to the FilterSDK/c_loader samples.
   Copy the chosen loader and avisynth_c_loader_common.h into your project.
   CMake location: share/doc/avisynth/examples/c_loader.
@@ -369,6 +536,35 @@ Bugfixes:
   comparing the output of the different CPU paths, then analysed and fixed with AI tools. Some were reported by users.
 
 Bugfixes, bugs in normal use:
+- Fix: two host threads using one environment at the same time shared their call stack state. The per-thread data
+  (ScriptEnvironmentTLS) exists only for AviSynth's own threads (Prefetch workers); threads started by the host
+  had none and all used the core's copy:
+  - GetFrame depth: an Invoke on thread B while thread A was inside GetFrame counted as a runtime call (made from a
+    GetFrame, like ScriptClip), which skips the cache and MT mechanism: every filter it made had no cache, for
+    good. The unsynchronized ++/-- from two threads could also leave the count wrong for the rest of the session.
+  - Invoke depth: Prefetch did not submit jobs on thread A while thread B was inside an Invoke.
+  - cache growth suppression (CacheStack saved thread A's flag on thread B and wrote it back) and the UTF-8 script
+    flag.
+  AvsPmod 2.7.9.7 (doom9 p=2053182, gispos): editing the script after its Fast Clip split while the frame thread
+  was still drawing a QTGMC + MCTemporalDenoise frame. The new chain's constructors (masktools2) read frames 0-4
+  about 2100 times per second instead of 12 times, the refresh did not return for minutes ("Waiting for avisynth
+  clip"), and the play loop stayed at seconds per frame afterwards.
+  Now this state (GetFrame depth, Invoke depth, cache growth suppression, UTF-8 script flag) is kept per OS
+  thread for every thread (ThreadCallState.h: four thread local values stored like the TLS pointer, TlsGetValue
+  on XP builds, no allocation). This is the original Neo deadlock fix design again (2018-03, __declspec(thread)
+  counters); a 2018-07 Neo refactor moved them into the per-environment TLS, which all host threads share.
+  Single-threaded and Prefetch cache test cases unchanged. Existed since 3.6.0.
+- Fix: a script opened in the same process by AviSource("x.avs") (a second environment, through the VfW handler)
+  failed with "Avisynth read error: Not supported frame data transfer. up:CPU down:<number>" within the first frames
+  when the outer script had Prefetch and the opened one had ColorBars, BlankClip, MessageClip (these wrap their
+  clip in OnCPU since 3.7.1) or an explicit OnCPU.
+  The outer Prefetch thread reads the inner frames, and there the inner environment's current device is the outer
+  environment's CPU device (the per-thread data of an AviSynth thread wins over the environment's own). OnDevice
+  compared the two CPU devices by pointer and asked for a CPU to CPU transfer engine, which does not exist.
+  Two CPU devices are now one memory: no transfer, the child gets its own device, then the caller's is set back.
+  The error message printed the downstream device name with %d (a pointer value), now %s.
+  Not fixed: such an inner script still uses the outer thread's other per-thread data too, e.g. its ScriptClip
+  sees the outer script's global variables, not its own (see TODO.md). Existed since 3.6.0.
 - Fix: Prefetch pattern lock (Prefetcher.cpp): while unlocked, the step of each request was compared to the stored
   step, but the new step was never stored. The stored step stayed 1 (or the last step seen while locked), so from
   a cold start only step +1 could lock. SelectEven / SelectEvery(4) after Prefetch, playing backward, or a GUI
@@ -493,6 +689,14 @@ Bugfixes, bugs in normal use:
   MAX_PATH (260) includes the terminating zero, so 260 needs it too. A UNC path "\\server\share\..." got
   "\\?\\\server\..." instead of "\\?\UNC\server\share\...", so long UNC paths always failed. "\\.\" device paths
   are left as they are. Existed since 3.7.0 (long path support).
+- Fix: Linux/macOS/BSD: ListAutoloadDirs listed the system plugin folder twice, and autoload scanned it twice,
+  when an LD_LIBRARY_PATH entry was the core's install folder: <entry>/avisynth (added since 3.7.4) is the same as
+  CORE_PLUGIN_INSTALL_PATH/avisynth. Loading was not affected (a plugin or .avsi with the same base name is loaded
+  once). AddAutoloadDir now keeps every folder once (after the full path is made; case insensitive on Windows):
+  added again at the end it is ignored, as the earlier place has the higher priority; added to the front
+  (toFront=true) it is moved there. The same covers e.g. HKCU and HKLM PluginDir+ naming one folder on Windows.
+  Example: Raspberry Pi 5, core installed to <prefix>, LD_LIBRARY_PATH=<prefix>/lib: <prefix>/lib/avisynth/ was
+  listed twice. Reported by the AVSMeter port. Existed since 3.7.4.
 - Fix: Windows ARM64 (and MinGW/GCC x86/x64) builds: the USER_CLASSIC_PLUGINS and MACHINE_CLASSIC_PLUGINS macros
   of the default autoload folder list were never expanded, so they stayed as relative folder names:
   ListAutoloadDirs (e.g. AVSMeter64 -avsinfo on Windows on Arm) showed "<current folder>\USER_CLASSIC_PLUGINS\" and
@@ -661,6 +865,9 @@ Bugfixes, bugs in normal use:
     Compare(c, c.Invert(), "", "log.txt")               6.2-7.4 -> 1.8-1.9
     Compare(c, c.Invert(), show_graph=true)            11.0     -> 5.5 (drawing the text stays locked)
   Existed since 3.6.0 (WriteFile), 3.4.0 (Compare).
+- Fix: WriteFileEnd ignored its "local" parameter: Create_End passed the arguments in the wrong order, local went to
+  the flush flag and local was always true. Now local works (default false, as for WriteFileStart) and flush is
+  always true, as documented. Existed since 3.6.0.
 
 Bugfixes, accuracy: rounding, limited range levels:
   Output changes by a rounding step; the values now match ConvertBits and the other paths.
@@ -749,6 +956,19 @@ Bugfixes, same output on every CPU, OS and compiler:
 Bugfixes, crash or hang on unusual parameters or input:
   Most of them found by AddressSanitizer (ASan) builds: memory access outside the frame or the buffer, division by zero, endless
   loop. Most need an unusual parameter or input.
+- Fix: ArrayAdd, ArrayIns and ArraySet with a new dictionary key past 32767 elements stored a negative array size
+  (AVSValue::array_size is a short, the constructor cast the int size): crash at the next use, e.g. ArraySize or
+  reading an element. Now an error: "ArrayAdd: the array size limit (32767) is reached"; the new a[] = v gives
+  the same limit. Existed since 3.6.0.
+- Fix: TimeStretch with 17-32 audio channels crashed the host (stack buffer overflow, 0xC0000409), with any
+  tempo, rate or pitch: SoundTouch's anti-alias filter (FIRFilter::evaluateFilterMulti, the C routine for 3 or
+  more channels) summed into a stack array of 16 while SOUNDTOUCH_MAX_CHANNELS is 32. The samples pass the rate
+  transposer and its anti-alias filter even at rate 1.0, so only aa=0 avoided it. The
+  SoundTouch clone of the release builds (master after 2.3.3, with the 16 -> 32 channel increase) had the limit
+  raised but not the array; fixed upstream in SoundTouch 2.4.1, which the release builds use now.
+  More than 32 channels: TimeStretch now gives "at most 32 audio channels are supported" before it starts;
+  SoundTouch's own error came from inside the constructor and left the buffers allocated.
+  Existed since 3.7.4.
 - Fix: SSRC: the sample counts were int: a request of more than 2^31 samples (count x channels, e.g. 1.5 hours of
   8 channel 48 kHz audio in one call) overflowed (UB). GetAudio splits a request into pieces of one second now;
   the pieces continue each other, so nothing is computed twice. Also: when the source audio threw an error in the
@@ -929,12 +1149,34 @@ Optimizations:
   values in all planes, 8 matrices, 16 bit to 8-16 bit and float).
 
 Documentation:
+- LoadVFAPIPlugin (VFAPI/TMPGEnc import plugins, e.g. QTReader) is marked as removed everywhere: it is not part of
+  AviSynth+ (the VFAPIFilter plugin was split off and its build disabled when the plugin management was rewritten).
+  syntax.rst, syntax_plugins.rst, syntax_sections.rst, importing_media.rst, faq_loading_clips.rst, faq.rst.
 - New: contributing/release_full_build.rst, the full Windows release build (make_release.bat): installers,
   files-only pack, PDB files and checksums in one run, dependencies from pinned sources, version bump and tagging order.
 - Resize, UserDefined2Resize: link to the external command line tool SincDownsizeCoeffs by DTL (MIT license, C++17
   source, https://github.com/DTL2020/SincDownsizeCoeffs/releases), which computes b, c and s for different use
   cases. Input: a mode (1 to 4), the downsize ratio and the overshoot of the source in percent, measured on the
   source upsampled with SincResize to 2x or more. Doom9: https://forum.doom9.org/showthread.php?p=2052516#post2052516
+- New: "Script encoding (UTF-8 with BOM)" in the syntax page: what a BOM script changes, before/after tables,
+  notes for hosts and plugin authors.
+  https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/syntax/syntax.html#syntax-script-encoding
+- Updated for UTF-8 scripts with BOM:
+  Import: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/import.html
+  Eval, Import: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/syntax/syntax_internal_functions_control.html
+  ScriptName, ScriptFile, ScriptDir (and the Utf8 variants, now documented):
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/syntax/syntax_internal_functions_script.html
+  API V14.2: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/FilterSDK/FilterSDK.html#what-s-new-in-the-api-v14
+  C API loader has_at_least_v14_2: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/FilterSDK/C_api.html
+  WriteFile (utf8, and local, documented now):
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/write.html
+  ConditionalReader (utf8, local): https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/conditionalreader.html
+  utf8 parameter: https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/compare.html
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/syntax/syntax_internal_functions_debug.html (SetLogParams)
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/imagewriter.html
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/imagesource.html
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/supereq.html
+    https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/directshowsource.html (logfile)
 
 20261025 3.7.6.r4909
 --------------------

@@ -70,6 +70,9 @@
 //               C API V14 additions in parallel (see avisynth_c.h)
 // 20261109  V14.1 Frame properties: _Range is the stored key (ITU-T H.273: 0 limited, 1 full), _ColorRange is its
 //               older name with 0 and 1 swapped, an alias of the same key. No API change.
+// 20261203  V14.2 Scripts: a UTF-8 BOM at the start of a script (Import, Eval, also a host's Eval text) marks it
+//               as UTF-8: the BOM is skipped, and in such a script an optional [utf8]b parameter that the
+//               script did not pass gets true (core and plugin functions alike). No API change.
 
 // http://avisynth.nl
 
@@ -141,7 +144,7 @@ enum AvsVersion {
   AVISYNTH_CLASSIC_INTERFACE_VERSION_26BETA = 5,
   AVISYNTH_CLASSIC_INTERFACE_VERSION = 6,
   AVISYNTH_INTERFACE_VERSION = 14,
-  AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 1 // reset to zero whenever the normal interface version bumps
+  AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 2 // reset to zero whenever the normal interface version bumps
 };
 
 /* Compiler-specific crap */
@@ -213,7 +216,7 @@ enum AvsPlane {
   PLANAR_B_ALIGNED = PLANAR_B | PLANAR_ALIGNED,
 };
 
-class AvisynthError /* exception */ {
+class AVS_EXCEPTION_EXPORT AvisynthError /* exception */ {
 public:
   const char* const msg;
   AvisynthError(const char* _msg) : msg(_msg) {}
@@ -1566,6 +1569,12 @@ public:
   AVSValue(const AVSValue& v, bool no_deep_arrays);
   void            Assign2(const AVSValue* src, bool init, bool no_deep_arrays);
 
+  // Script engine in-place array editing (core only, no layout change). Valid on a value the caller owns
+  // exclusively: arrays are deep-copied on every copy, so a variable's stored array has no other owner.
+  void            SwapContent(AVSValue& other); // raw swap of the two values: nothing copied, released or freed
+  AVSValue*       ArrayDataMutable(); // the elements of an array, nullptr if not an array
+  void            ArrayReplaceStorage(AVSValue* new_array, int new_size); // frees the old element storage (with its elements)
+
 #endif
 }; // end class AVSValue
 
@@ -1691,7 +1700,7 @@ public:
   virtual void ThrowError(const char* fmt, ...) = 0;
 #endif
 
-  class NotFound /*exception*/ {};  // thrown by Invoke and GetVar
+  class AVS_EXCEPTION_EXPORT NotFound /*exception*/ {};  // thrown by Invoke and GetVar
 
   typedef AVSValue (__cdecl *ApplyFunc)(AVSValue args, void* user_data, IScriptEnvironment* env);
 

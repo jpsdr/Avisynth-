@@ -32,13 +32,13 @@ Syntax and Parameters
 
 ::
 
-    WriteFile (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "flush")
+    WriteFile (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "flush", bool "local", bool "utf8")
 
-    WriteFileIf (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "flush")
+    WriteFileIf (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "flush", bool "local", bool "utf8")
 
-    WriteFileStart (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append")
+    WriteFileStart (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "local", bool "utf8")
 
-    WriteFileEnd (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append"*)
+    WriteFileEnd (clip, string filename, string expression1 [, string expression2 [, ...]], bool "append", bool "local", bool "utf8")
 
 .. describe:: clip
 
@@ -83,6 +83,31 @@ Syntax and Parameters
       and always *true* (no user option) for **WriteFileStart** and
       **WriteFileEnd**.
     * Note that flushing after every frame may be significantly slower.
+
+.. describe:: local
+
+    As in :ref:`ScriptClip`: when *true*, the expressions are evaluated in a
+    new variable scope, ``last`` and ``current_frame`` are set there; when
+    *false*, they are set in the script's own scope and restored afterwards.
+
+    Default: *true* when the expressions are function objects, else *false*.
+    (Before 3.7.7 **WriteFileEnd** ignored this parameter and always used
+    *true*.)
+
+.. describe:: utf8
+
+    *true*: ``filename`` is UTF-8 (Windows). *false*: it is ANSI (the system
+    code page), as before 3.7.7. On Linux and macOS file names are taken as
+    they are.
+
+    * In a :ref:`UTF-8 script (BOM) <syntax-script-encoding>` it is *true*
+      when not given, so e.g. ``WriteFile(ScriptDir() + "log.txt", ...)``
+      works there with any folder name.
+    * The file content is not converted: the strings are written as their
+      bytes (UTF-8 in a UTF-8 script), and :doc:`conditionalreader` reads
+      them back the same way.
+
+    Default: *false*
 
 
 Examples
@@ -183,7 +208,11 @@ Changelog
 +----------------+------------------------------------------------------------+
 | Version        | Changes                                                    |
 +================+============================================================+
-| AviSynth+ 3.7.7| Fix: the video before WriteFile is no longer serialized    |
+| AviSynth+ 3.7.7| Added "utf8" (file name in UTF-8; true by default in a     |
+|                | UTF-8 script with BOM).                                    |
+|                | Fix: **WriteFileEnd** ignored "local".                     |
+|                | Documented "local".                                        |
+|                | Fix: the video before WriteFile is no longer serialized    |
 |                | under Prefetch (``MT_NICE_FILTER``, only the expressions   |
 |                | and the file are locked).                                  |
 +----------------+------------------------------------------------------------+

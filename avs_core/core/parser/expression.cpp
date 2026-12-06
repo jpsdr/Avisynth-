@@ -38,6 +38,7 @@
 #include "../exception.h"
 #include "../internal.h"
 #include "../InternalEnvironment.h"
+#include "../vartable.h"
 #ifdef AVS_WINDOWS
 #include <avs/win.h>
 #else
@@ -589,11 +590,13 @@ AVSValue ExpVariableReference::Evaluate(IScriptEnvironment* env)
     // Swap order to match ::Call below -- Gavino Jan 2010
 
     // next look for an argless function
-    if (!env->InvokeTry(&result, name, AVSValue(0,0)))
+    // (internal Invoke_, same as InvokeTry, but it passes on whether this script is UTF-8)
+    InternalEnvironment* env2 = static_cast<InternalEnvironment*>(env);
+    if (!env2->Invoke_(&result, AVSValue(), name, nullptr, AVSValue(0, 0), nullptr, utf8 ? 1 : 0))
     {
       // finally look for a single-arg function taking implicit "last"
       AVSValue last;
-      if (!env->GetVarTry("last", &last) || !env->InvokeTry(&result, name, last))
+      if (!env->GetVarTry("last", &last) || !env2->Invoke_(&result, AVSValue(), name, nullptr, last, nullptr, utf8 ? 1 : 0))
       {
         // and we are giving a last chance, the variable may exist here after the avsi autoload mechanism
         if (env->GetVarTry(name, &result)) {
@@ -638,8 +641,8 @@ AVSValue ExpGlobalAssignment::Evaluate(IScriptEnvironment* env)
 
 
 ExpFunctionCall::ExpFunctionCall( const char* _name, const PExpression& _func, PExpression* _arg_exprs,
-                   const char** _arg_expr_names, int _arg_expr_count, bool _oop_notation )
-  : name(_name), func(_func), arg_expr_count(_arg_expr_count), oop_notation(_oop_notation)
+                   const char** _arg_expr_names, int _arg_expr_count, bool _oop_notation, bool _utf8 )
+  : name(_name), func(_func), arg_expr_count(_arg_expr_count), oop_notation(_oop_notation), utf8(_utf8)
 {
   arg_exprs = new PExpression[arg_expr_count];
   arg_expr_names = new const char*[arg_expr_count];
@@ -655,11 +658,74 @@ ExpFunctionCall::~ExpFunctionCall(void)
   delete[] arg_expr_names;
 }
 
-AVSValue ExpFunctionCall::Evaluate(IScriptEnvironment* env)
+// The function call part of ExpFunctionCall::Evaluate, with the arguments already evaluated.
+// args[0] is reserved for the implicit last, args[1..arg_expr_count] are the arguments.
+// eval_result: the function value when real_name came from it (kept alive during the call).
+static AVSValue CallEvaluated(IScriptEnvironment* env, const char* real_name, const Function* real_func,
+  const AVSValue& eval_result, std::vector<AVSValue>& args, const char* const* arg_expr_names, int arg_expr_count,
+  bool oop_notation, bool utf8)
 {
   AVSValue result;
-  InternalEnvironment *env2 = static_cast<InternalEnvironment*>(env);
+  InternalEnvironment* env2 = static_cast<InternalEnvironment*>(env);
 
+  AVSValue implicit_last = oop_notation ? AVSValue() : env2->GetVarDef("last");
+  args[0] = implicit_last;
+  bool notfound = false;
+  try
+  { // Invoke can always throw by calling a constructor of a filter that throws
+    // first give args with implicite_last as a separate parameter
+    // and w/o implicit_last in the args array
+    if (env2->Invoke_(&result, implicit_last,
+      real_name, real_func, AVSValue(args.data() + 1, arg_expr_count), arg_expr_names, utf8 ? 1 : 0))
+      return result;
+  }
+  catch (const IScriptEnvironment::NotFound&) {
+    notfound = true;
+  }
+
+  if (notfound && implicit_last.IsClip())
+  {
+    // Give a final chance with a forced implicite last trial for functions like "Animate"
+    // which has with-clip and clipless function signatures.
+    // For cases when clipless signature is found but during instantiating a function
+    // inside its internal expression parameter fails to intantiate without a clip input
+    // and it turnes out that the signature with implicit_last would work.
+    try
+    {
+      std::vector<const char *> arg_expr_names2(arg_expr_count + 1);
+      for (int a = 0; a < arg_expr_count; ++a)
+        arg_expr_names2[a + 1] = arg_expr_names[a];
+      arg_expr_names2[0] = nullptr;
+      // with impicite_last inside the array
+      if (env2->Invoke_(&result, AVSValue(),
+        real_name, real_func, AVSValue(args.data(), arg_expr_count + 1), arg_expr_names2.data(), utf8 ? 1 : 0))
+        return result;
+    }
+    catch (const IScriptEnvironment::NotFound&) {}
+  }
+
+  if (real_name == nullptr) {
+    // anonymous function
+    env->ThrowError("Script error: Invalid arguments to %s.",
+      eval_result.AsFunction()->ToString(env));
+  }
+  else {
+    AVSValue var;
+    if (env->GetVarTry(real_name, &var) && var.IsFunction() && var.AsFunction()->GetLegacyName()) {
+      real_name = var.AsFunction()->GetLegacyName();
+    }
+    env->ThrowError(env->FunctionExists(real_name) ?
+      "Script error: Invalid arguments to function '%s'." :
+      "Script error: There is no function named '%s'.", real_name);
+  }
+
+  assert(0);  // we should never get here
+  return 0;
+}
+
+
+AVSValue ExpFunctionCall::Evaluate(IScriptEnvironment* env)
+{
   const char* real_name = name;
   const Function* real_func = nullptr;
   AVSValue eval_result; // function must be exist until the function call ends
@@ -684,59 +750,460 @@ AVSValue ExpFunctionCall::Evaluate(IScriptEnvironment* env)
   for (int a = 0; a < arg_expr_count; ++a)
     args[a + 1] = arg_exprs[a]->Evaluate(env);
 
-  AVSValue implicit_last = oop_notation ? AVSValue() : env2->GetVarDef("last");
-  args[0] = implicit_last;
-  bool notfound = false;
-  try
-  { // Invoke can always throw by calling a constructor of a filter that throws
-    // first give args with implicite_last as a separate parameter
-    // and w/o implicit_last in the args array
-    if (env2->Invoke_(&result, implicit_last,
-      real_name, real_func, AVSValue(args.data() + 1, arg_expr_count), arg_expr_names))
-      return result;
-  }
-  catch (const IScriptEnvironment::NotFound&) {
-    notfound = true;
-  }
+  return CallEvaluated(env, real_name, real_func, eval_result, args, arg_expr_names, arg_expr_count, oop_notation, utf8);
+}
 
-  if (notfound && implicit_last.IsClip())
-  {
-    // Give a final chance with a forced implicite last trial for functions like "Animate"
-    // which has with-clip and clipless function signatures.
-    // For cases when clipless signature is found but during instantiating a function
-    // inside its internal expression parameter fails to intantiate without a clip input
-    // and it turnes out that the signature with implicit_last would work.
-    try
-    {
-      std::vector<const char *> arg_expr_names2(arg_expr_count + 1);
-      for (int a = 0; a < arg_expr_count; ++a)
-        arg_expr_names2[a + 1] = arg_expr_names[a];
-      arg_expr_names2[0] = nullptr;
-      // with impicite_last inside the array
-      if (env2->Invoke_(&result, AVSValue(),
-        real_name, real_func, AVSValue(args.data(), arg_expr_count + 1), arg_expr_names2.data()))
-        return result;
+bool ExpFunctionCall::HasArgNames() const
+{
+  for (int i = 0; i < arg_expr_count; ++i)
+    if (arg_expr_names[i]) return true;
+  return false;
+}
+
+AVSValue ExpFunctionCall::CallWithArgs(IScriptEnvironment* env, std::vector<AVSValue>& args)
+{
+  assert(name != nullptr && (int)args.size() == arg_expr_count + 1);
+  return CallEvaluated(env, name, nullptr, AVSValue(), args, arg_expr_names, arg_expr_count, oop_notation, utf8);
+}
+
+
+/**** In-place array access (ExpArrayGet, ExpArrayModify) ****/
+
+namespace {
+
+enum {
+  AE_OK = 0, AE_NOT_ARRAY, AE_RANGE, AE_KEY_NOT_FOUND, AE_DICT_FORMAT, AE_BAD_INDEX, AE_SIZE_LIMIT, AE_SORT_TYPES
+};
+
+struct ArrayError {
+  int code = AE_OK;
+  int level = 0; // number of indexes applied before the failing one
+  int index = 0;
+  int size = 0;
+  const char* key = nullptr;
+};
+
+// The position of the [key, value] pair in a dictionary style array (case insensitive),
+// -1: not found, -2: an element before the match is not a [string, any] pair (as ArrayGet and ArraySet check).
+static int FindKey(const AVSValue& dict, const char* key)
+{
+  const int size = dict.ArraySize();
+  for (int i = 0; i < size; i++) {
+    const AVSValue& pair = dict[i];
+    if (!pair.IsArray() || pair.ArraySize() < 2)
+      return -2;
+    if (pair[0].IsString() && !lstrcmpi(pair[0].AsString(), key))
+      return i;
+  }
+  return -1;
+}
+
+// Follows idx[0..count-1] from cur, cur ends on the addressed element. Every level must exist.
+static int Walk(AVSValue*& cur, const AVSValue* idx, int count, ArrayError& err)
+{
+  for (int l = 0; l < count; l++) {
+    err.level = l;
+    if (!cur->IsArray())
+      return err.code = AE_NOT_ARRAY;
+    AVSValue* data = cur->ArrayDataMutable();
+    if (idx[l].IsString()) {
+      const int f = FindKey(*cur, idx[l].AsString());
+      if (f == -2)
+        return err.code = AE_DICT_FORMAT;
+      if (f < 0) {
+        err.key = idx[l].AsString();
+        return err.code = AE_KEY_NOT_FOUND;
+      }
+      cur = data[f].ArrayDataMutable() + 1; // the value of the pair
     }
-    catch (const IScriptEnvironment::NotFound&) {}
+    else if (idx[l].IsInt()) {
+      const int i = idx[l].AsInt();
+      if (i < 0 || i >= cur->ArraySize()) {
+        err.index = i;
+        err.size = cur->ArraySize();
+        return err.code = AE_RANGE;
+      }
+      cur = &data[i];
+    }
+    else
+      return err.code = AE_BAD_INDEX;
   }
+  return AE_OK;
+}
 
-  if (real_name == nullptr) {
-    // anonymous function
-    env->ThrowError("Script error: Invalid arguments to %s.",
-      eval_result.AsFunction()->ToString(env));
+// Grows (delta = 1: *in goes to pos) or shrinks (delta = -1: the element at pos goes to *out) one array level.
+// The elements are moved, not copied.
+static int Resize(AVSValue& arr, int pos, int delta, AVSValue* in, AVSValue* out, ArrayError& err)
+{
+  const int size = arr.ArraySize();
+  const int new_size = size + delta;
+  if (new_size > 32767) { // AVSValue::array_size is a short
+    err.size = size;
+    return err.code = AE_SIZE_LIMIT;
+  }
+  AVSValue* old = arr.ArrayDataMutable();
+  AVSValue* fresh = new AVSValue[new_size];
+  if (delta > 0) {
+    for (int j = 0; j < pos; j++) fresh[j].SwapContent(old[j]);
+    fresh[pos].SwapContent(*in);
+    for (int j = pos; j < size; j++) fresh[j + 1].SwapContent(old[j]);
   }
   else {
-    AVSValue var;
-    if (env->GetVarTry(real_name, &var) && var.IsFunction() && var.AsFunction()->GetLegacyName()) {
-      real_name = var.AsFunction()->GetLegacyName();
+    for (int j = 0; j < pos; j++) fresh[j].SwapContent(old[j]);
+    out->SwapContent(old[pos]);
+    for (int j = pos + 1; j < size; j++) fresh[j - 1].SwapContent(old[j]);
+  }
+  arr.ArrayReplaceStorage(fresh, new_size); // the old storage holds only emptied values now
+  return AE_OK;
+}
+
+struct PeekCtx {
+  const AVSValue* idx;
+  int count;
+  AVSValue result;
+};
+
+// VarAccessFn: copies the addressed element only. 0 = done, else not handled here (the caller falls back
+// to ArrayGet, which gives the error message).
+static int ArrayPeekFn(AVSValue& var, void* p)
+{
+  PeekCtx* c = static_cast<PeekCtx*>(p);
+  ArrayError err;
+  AVSValue* cur = &var;
+  if (Walk(cur, c->idx, c->count - 1, err) != AE_OK || !cur->IsArray())
+    return 1;
+  const AVSValue& last = c->idx[c->count - 1];
+  if (last.IsString()) {
+    const int f = FindKey(*cur, last.AsString());
+    if (f == -2)
+      return 1;
+    c->result = f < 0 ? AVSValue() : (*cur)[f][1]; // a missing key gives undefined, as ArrayGet(a, "key")
+    return 0;
+  }
+  if (!last.IsInt())
+    return 1;
+  const int i = last.AsInt();
+  if (i < 0 || i >= cur->ArraySize())
+    return 1;
+  c->result = (*cur)[i];
+  return 0;
+}
+
+struct QueryCtx {
+  int kind;
+  AVSValue result;
+};
+
+// VarAccessFn for ExpArrayQuery: 0 = done, else not handled here (the caller runs the original call,
+// which gives the result or the error message).
+static int ArrayQueryFn(AVSValue& var, void* p)
+{
+  QueryCtx* c = static_cast<QueryCtx*>(p);
+  if (!var.IsArray())
+    return 1;
+  const int size = var.ArraySize();
+  if (c->kind == ExpArrayQuery::Q_SIZE) {
+    c->result = size;
+    return 0;
+  }
+  std::vector<std::pair<const AVSValue*, int>> order;
+  if (ArraySortOrder(var, order) != ARRAYSORT_OK)
+    return 1;
+  // the result is the only copy: built in place, as AVSValue(elements, size) would copy each element again
+  AVSValue result(nullptr, 0);
+  if (size > 0) {
+    AVSValue* sorted = new AVSValue[size];
+    for (int i = 0; i < size; i++)
+      sorted[i] = *order[i].first;
+    result.ArrayReplaceStorage(sorted, size);
+  }
+  c->result.SwapContent(result);
+  return 0;
+}
+
+struct ModifyCtx {
+  int op;
+  const AVSValue* idx;
+  int count;
+  AVSValue* value;  // OP_SET/APPEND/INSERT: moved in, holds the replaced content afterwards
+  AVSValue* pair;   // OP_SET with a string key: the prebuilt [key, value] pair, moved in
+  AVSValue garbage; // OP_DELETE: the removed element
+  ArrayError err;
+};
+
+// VarAccessFn: the change itself. Every check comes before the first change, so on an error nothing is
+// changed. Whatever is replaced or removed is moved out to the context, and it is released by the caller,
+// after the variable table lock (a clip release can run filter destructors).
+static int ArrayModifyFn(AVSValue& var, void* p)
+{
+  ModifyCtx* c = static_cast<ModifyCtx*>(p);
+  ArrayError& err = c->err;
+  if (c->op == ExpArrayModify::OP_SORT) {
+    // a = ArraySort(a): the elements are moved to their sorted places, nothing is copied
+    if (!var.IsArray())
+      return err.code = AE_NOT_ARRAY;
+    std::vector<std::pair<const AVSValue*, int>> order;
+    if (ArraySortOrder(var, order) != ARRAYSORT_OK)
+      return err.code = AE_SORT_TYPES;
+    const int size = var.ArraySize();
+    if (size == 0)
+      return AE_OK;
+    AVSValue* old = var.ArrayDataMutable();
+    AVSValue* sorted = new AVSValue[size];
+    for (int i = 0; i < size; i++)
+      sorted[i].SwapContent(old[order[i].second]);
+    var.ArrayReplaceStorage(sorted, size); // the old storage holds only emptied values now
+    return AE_OK;
+  }
+  const int path = c->op == ExpArrayModify::OP_APPEND ? c->count : c->count - 1;
+  AVSValue* cur = &var;
+  if (Walk(cur, c->idx, path, err) != AE_OK)
+    return err.code;
+  err.level = path;
+  if (!cur->IsArray())
+    return err.code = AE_NOT_ARRAY;
+  const int size = cur->ArraySize();
+  AVSValue* data = cur->ArrayDataMutable();
+  if (c->op == ExpArrayModify::OP_APPEND)
+    return Resize(*cur, size, 1, c->value, nullptr, err);
+
+  const AVSValue& last = c->idx[path];
+  if (last.IsString()) {
+    if (c->op != ExpArrayModify::OP_SET && c->op != ExpArrayModify::OP_DELETE)
+      return err.code = AE_BAD_INDEX;
+    const int f = FindKey(*cur, last.AsString());
+    if (f == -2)
+      return err.code = AE_DICT_FORMAT;
+    if (c->op == ExpArrayModify::OP_DELETE)
+      return f < 0 ? AE_OK : Resize(*cur, f, -1, nullptr, &c->garbage, err); // missing key: no-op
+    if (f >= 0) {
+      data[f].SwapContent(*c->pair); // replace the whole pair, as ArraySet(a, v, "key")
+      return AE_OK;
     }
-    env->ThrowError(env->FunctionExists(real_name) ?
-      "Script error: Invalid arguments to function '%s'." :
-      "Script error: There is no function named '%s'.", real_name);
+    return Resize(*cur, size, 1, c->pair, nullptr, err); // append [key, value]
+  }
+  if (!last.IsInt())
+    return err.code = AE_BAD_INDEX;
+  const int i = last.AsInt();
+  const int max_pos = c->op == ExpArrayModify::OP_INSERT ? size : size - 1;
+  if (i < 0 || i > max_pos) {
+    err.index = i;
+    err.size = size;
+    return err.code = AE_RANGE;
+  }
+  if (c->op == ExpArrayModify::OP_SET) {
+    data[i].SwapContent(*c->value);
+    return AE_OK;
+  }
+  if (c->op == ExpArrayModify::OP_INSERT)
+    return Resize(*cur, i, 1, c->value, nullptr, err);
+  return Resize(*cur, i, -1, nullptr, &c->garbage, err);
+}
+
+} // namespace
+
+
+void ExpArrayGet::AddGroup(const PExpression* idx, int count)
+{
+  assert(!append_marker);
+  if (count == 0) {
+    append_marker = true;
+    return;
+  }
+  for (int i = 0; i < count; i++)
+    indexes.push_back(idx[i]);
+  group_sizes.push_back(count);
+}
+
+// one ArrayGet call per group on an already evaluated array, as before the in-place read existed
+AVSValue ExpArrayGet::CallArrayGet(IScriptEnvironment* env, AVSValue& cur, const AVSValue* idx, int count)
+{
+  int pos = 0;
+  for (int g : group_sizes) {
+    std::vector<AVSValue> args(g + 2);
+    std::vector<const char*> names(g + 1, nullptr);
+    args[1] = cur;
+    for (int i = 0; i < g; i++)
+      args[i + 2] = idx[pos + i];
+    pos += g;
+    cur = CallEvaluated(env, "ArrayGet", nullptr, AVSValue(), args, names.data(), g + 1, true, utf8);
+  }
+  assert(pos == count);
+  return cur;
+}
+
+AVSValue ExpArrayGet::Evaluate(IScriptEnvironment* env)
+{
+  if (append_marker)
+    env->ThrowError("Script error: array indexing must have at least one index");
+  InternalEnvironment* env2 = static_cast<InternalEnvironment*>(env);
+  const int count = (int)indexes.size();
+  std::vector<AVSValue> idx(count);
+  const char* var = base->GetLvalue();
+  if (var && !env2->IsBuiltinOverridden("ArrayGet")) {
+    for (int i = 0; i < count; i++)
+      idx[i] = indexes[i]->Evaluate(env);
+    PeekCtx ctx{ idx.data(), count, AVSValue() };
+    if (env2->VarAccess(var, VarTable::ACCESS_READ, ArrayPeekFn, &ctx) == 0)
+      return ctx.result;
+    // not a variable (e.g. an argless function), or an error: ArrayGet gives the result or the message
+    AVSValue cur = base->Evaluate(env);
+    return CallArrayGet(env, cur, idx.data(), count);
+  }
+  // the old evaluation order: the base, then each group's indexes before its ArrayGet call
+  AVSValue cur = base->Evaluate(env);
+  int pos = 0;
+  for (int g : group_sizes) {
+    for (int i = pos; i < pos + g; i++)
+      idx[i] = indexes[i]->Evaluate(env);
+    std::vector<AVSValue> args(g + 2);
+    std::vector<const char*> names(g + 1, nullptr);
+    args[1] = cur;
+    for (int i = 0; i < g; i++)
+      args[i + 2] = idx[pos + i];
+    pos += g;
+    cur = CallEvaluated(env, "ArrayGet", nullptr, AVSValue(), args, names.data(), g + 1, true, utf8);
+  }
+  return cur;
+}
+
+
+AVSValue ExpArrayQuery::Evaluate(IScriptEnvironment* env)
+{
+  InternalEnvironment* env2 = static_cast<InternalEnvironment*>(env);
+  ExpFunctionCall* c = call->AsFunctionCall();
+  if (!env2->IsBuiltinOverridden(c->GetName())) {
+    QueryCtx ctx{ kind, AVSValue() };
+    if (env2->VarAccess(var, VarTable::ACCESS_READ, ArrayQueryFn, &ctx) == 0)
+      return ctx.result;
+  }
+  return call->Evaluate(env);
+}
+
+
+bool ExpArrayModify::LegacyArgsMatch(const std::vector<AVSValue>& idx) const
+{
+  // the built-in signatures: ArraySet "..i+" and "..s", ArrayAdd "..i*", ArrayIns "..i+", ArrayDel ".i+" and ".s",
+  // ArraySort "."
+  const int count = (int)idx.size();
+  if (op == OP_SORT)
+    return count == 0;
+  if (count == 1 && idx[0].IsString())
+    return op == OP_SET || op == OP_DELETE;
+  if (count == 0 && op != OP_APPEND)
+    return false;
+  for (const AVSValue& v : idx)
+    if (!v.IsInt())
+      return false;
+  return true;
+}
+
+void ExpArrayModify::Store(IScriptEnvironment* env, const AVSValue& v)
+{
+  if (is_global)
+    env->SetGlobalVar(name, v);
+  else
+    env->SetVar(name, v);
+}
+
+// the original statement with the evaluated arguments: a copy of the array goes to the built-in function
+void ExpArrayModify::CallLegacy(IScriptEnvironment* env, AVSValue& val, std::vector<AVSValue>& idx)
+{
+  ExpFunctionCall* call = legacy->AsFunctionCall();
+  std::vector<AVSValue> args(call->GetArgCount() + 1);
+  int k = 1;
+  args[k++] = call->GetArg(0)->Evaluate(env); // the array, as the original call reads it
+  if (op != OP_DELETE && op != OP_SORT)
+    args[k++] = val;
+  for (const AVSValue& v : idx)
+    args[k++] = v;
+  assert(k == (int)args.size());
+  Store(env, call->CallWithArgs(env, args));
+}
+
+AVSValue ExpArrayModify::Evaluate(IScriptEnvironment* env)
+{
+  InternalEnvironment* env2 = static_cast<InternalEnvironment*>(env);
+  ExpFunctionCall* call = legacy ? legacy->AsFunctionCall() : nullptr;
+  if (call && env2->IsBuiltinOverridden(call->GetName())) {
+    // not the built-in function: the original statement, unchanged
+    Store(env, legacy->Evaluate(env));
+    return AVSValue();
   }
 
-  assert(0);  // we should never get here
-  return 0;
+  // The right side, then the indexes, then the variable (the order of Python). The rewritten
+  // a = ArraySet(a, v, i) evaluated a first: it differs only if evaluating v or i changes the variable a.
+  AVSValue val;
+  if (value)
+    val = value->Evaluate(env);
+  const int count = (int)indexes.size();
+  std::vector<AVSValue> idx(count);
+  for (int i = 0; i < count; i++)
+    idx[i] = indexes[i]->Evaluate(env);
+
+  if (call && !LegacyArgsMatch(idx)) {
+    CallLegacy(env, val, idx); // the built-in function gives the result or the message
+    return AVSValue();
+  }
+
+  AVSValue ret;
+  if (withret)
+    ret = val;
+
+  // a string key set moves a prebuilt [key, value] pair in
+  AVSValue pair;
+  const bool keyed_set = op == OP_SET && count > 0 && idx[count - 1].IsString();
+  if (keyed_set) {
+    AVSValue elems[2] = { idx[count - 1], AVSValue() };
+    pair = AVSValue(elems, 2);
+    pair.ArrayDataMutable()[1].SwapContent(val);
+  }
+
+  ModifyCtx ctx{ op, idx.data(), count, &val, &pair, AVSValue(), ArrayError() };
+  const int scope = is_global ? VarTable::ACCESS_GLOBAL : VarTable::ACCESS_LOCAL;
+  int r = env2->VarAccess(name, scope, ArrayModifyFn, &ctx);
+  if (r == AE_OK)
+    return ret; // val, pair and ctx.garbage are released here, after the lock
+
+  if (call) {
+    // not in the scope the result is stored to (e.g. read from the global scope into a local variable),
+    // or an error: the original statement gives the same result or message as before
+    if (keyed_set)
+      pair.ArrayDataMutable()[1].SwapContent(val); // nothing was changed: take the value back
+    CallLegacy(env, val, idx);
+    return AVSValue();
+  }
+
+  if (r < 0) {
+    // the a[i] = v syntax on a variable from another scope: change a copy, store it as a = ArraySet(a, ...) would
+    AVSValue copy;
+    if (!env->GetVarTry(name, &copy))
+      env->ThrowError("I don't know what '%s' means.", name);
+    r = ArrayModifyFn(copy, &ctx);
+    if (r == AE_OK) {
+      Store(env, copy);
+      return ret;
+    }
+  }
+
+  const ArrayError& e = ctx.err;
+  switch (r) {
+  case AE_NOT_ARRAY:
+    if (e.level == 0)
+      env->ThrowError("Script error: array element assignment: '%s' is not an array", name);
+    env->ThrowError("Script error: array element assignment: '%s': index #%d is applied to a value that is not an array", name, e.level + 1);
+  case AE_RANGE:
+    env->ThrowError("Script error: array element assignment: '%s': index %d out of range (array size is %d)", name, e.index, e.size);
+  case AE_KEY_NOT_FOUND:
+    env->ThrowError("Script error: array element assignment: '%s': key \"%s\" not found", name, e.key);
+  case AE_DICT_FORMAT:
+    env->ThrowError("Script error: array element assignment: '%s': a key lookup needs an array of [string, any] elements", name);
+  case AE_SIZE_LIMIT:
+    env->ThrowError("Script error: array element assignment: '%s': the array size limit (32767) is reached", name);
+  default:
+    env->ThrowError("Script error: array element assignment: '%s': an index must be an integer or a string", name);
+  }
+  return AVSValue();
 }
 
 

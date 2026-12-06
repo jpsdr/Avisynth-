@@ -131,7 +131,22 @@ void ReportMe(const char * msg, ...) {
 static long gRefCnt=0;
 
 #ifdef XP_TLS
-DWORD dwTlsIndex = 0;
+// TLS_OUT_OF_INDEXES while not allocated: 0 is a valid index (possibly another module's slot after TlsFree),
+// TlsGetValue/TlsSetValue on TLS_OUT_OF_INDEXES just fail
+DWORD dwTlsIndex = TLS_OUT_OF_INDEXES;
+// ThreadCallState.h
+DWORD dwTlsIndexFrameDepth = TLS_OUT_OF_INDEXES;
+DWORD dwTlsIndexInvokeDepth = TLS_OUT_OF_INDEXES;
+DWORD dwTlsIndexSuppressCaching = TLS_OUT_OF_INDEXES;
+DWORD dwTlsIndexScriptUtf8 = TLS_OUT_OF_INDEXES;
+
+static void FreeTlsIndexes() {
+  for (DWORD* index : { &dwTlsIndex, &dwTlsIndexFrameDepth, &dwTlsIndexInvokeDepth, &dwTlsIndexSuppressCaching, &dwTlsIndexScriptUtf8 }) {
+    if (*index != TLS_OUT_OF_INDEXES)
+      TlsFree(*index);
+    *index = TLS_OUT_OF_INDEXES;
+  }
+}
 #endif
 
 extern "C" const GUID CLSID_CAVIFileSynth   // {E6D6B700-124D-11D4-86F3-DB80AFD98778}
@@ -315,14 +330,19 @@ BOOL APIENTRY DllMain(HANDLE hModule, ULONG ulReason, LPVOID lpReserved) {
 
 #ifdef XP_TLS
   if (ulReason == DLL_PROCESS_ATTACH) {
-    if ((dwTlsIndex = TlsAlloc()) == TLS_OUT_OF_INDEXES)
-      throw("Avisynth DLL load: TlsAlloc failed");
+    // no exception may leave DllMain: on failure free what was allocated and refuse the load (LoadLibrary fails)
+    for (DWORD* index : { &dwTlsIndex, &dwTlsIndexFrameDepth, &dwTlsIndexInvokeDepth, &dwTlsIndexSuppressCaching, &dwTlsIndexScriptUtf8 }) {
+      if ((*index = TlsAlloc()) == TLS_OUT_OF_INDEXES) {
+        _RPT0(0, "DllMain: TlsAlloc failed\n");
+        FreeTlsIndexes();
+        return FALSE;
+      }
+    }
     _RPT1(0, "DllMain: TlsAlloc: dwTlsIndex=0x%x\n", dwTlsIndex);
   }
   else if (ulReason == DLL_PROCESS_DETACH) {
     _RPT1(0, "DllMain: TlsFree: dwTlsIndex=0x%x\n", dwTlsIndex);
-    TlsFree(dwTlsIndex);
-    dwTlsIndex = 0;
+    FreeTlsIndexes();
   }
 #endif
 
