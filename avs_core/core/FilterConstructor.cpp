@@ -1,6 +1,7 @@
 #include "FilterConstructor.h"
 #include "avisynth.h"
 #include "InternalEnvironment.h"
+#include "float16_wrap.h"
 
 FilterConstructor::FilterConstructor(IScriptEnvironment2 * env,
   IScriptEnvironment_Avs25* env25,
@@ -39,7 +40,10 @@ FilterConstructor::FilterConstructor(IScriptEnvironment2 * env,
 // Changing the elements is safe: funcArgs is a private copy, the caller's arrays stay untouched.
 // deep: array elements as well, at any depth (pre-V11 C plugins). Not for 2.5 plugins, which
 // do not know deep copied arrays.
-void ValueTo32bit(AVSValue& v, bool deep)
+// An array of more than 32767 elements (type 'A') is an error: these plugins read arrays only through
+// the struct fields (type 'a', the 16 bit array_size), they cannot see it. Checked where the
+// conversion looks: the top level, and with deep the elements at any depth.
+void ValueToCompat32bitNoLargeArrays(AVSValue& v, bool deep)
 {
   switch (v.GetType()) {
   case AvsValueType::VALUE_TYPE_LONG:
@@ -49,11 +53,14 @@ void ValueTo32bit(AVSValue& v, bool deep)
     v = v.AsFloatf();
     break;
   case AvsValueType::VALUE_TYPE_ARRAY:
+    if (v.ArraySize() > 32767)
+      throw AvisynthError("An array of more than 32767 elements cannot be passed to a plugin built for an older "
+        "interface (AviSynth 2.5, or a C plugin before V11): it reads arrays of at most 32767 elements.");
     if (deep) {
       // operator[] returns a const reference to the stored element. const_cast keeps it a reference:
       // the elements are not const objects (allocated by new AVSValue[] in Assign2).
       for (int i = 0; i < v.ArraySize(); i++)
-        ValueTo32bit(const_cast<AVSValue&>(v[i]), true);
+        ValueToCompat32bitNoLargeArrays(const_cast<AVSValue&>(v[i]), true);
     }
     break;
   default:
@@ -65,23 +72,32 @@ void ValueTo32bit(AVSValue& v, bool deep)
 void ArgsTo32bit(AVSValue& args, bool deep)
 {
   for (int i = 0; i < args.ArraySize(); i++)
-    ValueTo32bit(const_cast<AVSValue&>(args[i]), deep);
+    ValueToCompat32bitNoLargeArrays(const_cast<AVSValue&>(args[i]), deep);
 }
 
-AVSValue FilterConstructor::InstantiateFilter() const
+AVSValue FilterConstructor::InstantiateFilter(bool last_use) const
 {
   // funcArgs is passed to the function as an array.
   // Calls the plugin's instance creator, which is usually Filter_Create(AVSValue args, void *user_data, IScriptEnvironment *env)
   // or create_c_filter
-  AVSValue funcArgs(CtorArgs.data(), (int)CtorArgs.size());
+  AVSValue funcArgs = last_use ?
+    AVSValue::ArrayFromMoved(CtorArgs.data(), (int)CtorArgs.size()) :
+    AVSValue(CtorArgs.data(), (int)CtorArgs.size());
   ScriptUtf8Scope script_utf8_scope(ScriptUtf8);
   if (Func->isPluginAvs25 || Func->isPluginPreV11C)
     ArgsTo32bit(funcArgs, Func->isPluginPreV11C);
 
-  AVSValue retval = Func->apply(funcArgs, Func->user_data, 
-    Func->isPluginAvs25 ? (IScriptEnvironment *)Env25 : 
-    Func->isPluginPreV11C ? (IScriptEnvironment*)EnvPreV11C : 
-    Env);
+  // apply takes the arguments by value: moved in, not copied (a 2.5 plugin: copied, funcArgs is read below)
+  // built-in functions: 16 bit float clips through 32 bit float when the function has no 16 bit float code
+  // (float16_wrap.h; plugins are not wrapped)
+  AVSValue retval = Func->isPluginAvs25 ?
+    Func->apply(funcArgs, Func->user_data, (IScriptEnvironment*)Env25) :
+    Func->isPluginPreV11C ?
+    Func->apply(std::move(funcArgs), Func->user_data, (IScriptEnvironment*)EnvPreV11C) :
+    ApplyWithFloat16Wrap(Func, std::move(funcArgs), Env,
+      [](const Function* fn, AVSValue&& a, void* ctx) -> AVSValue {
+        return fn->apply(std::move(a), fn->user_data, static_cast<IScriptEnvironment2*>(ctx));
+      }, Env);
   // pass back proper ScriptEnvironment, because a 2.5 plugin e.g. GRunT can back-Invoke ScriptClip
   if (Func->isPluginAvs25)
   {

@@ -36,17 +36,43 @@ The most important changes since 3.7.6; details in the sections below.
 - New: ``_Range`` frame property (H.273 numbers, ``_ColorRange`` is its alias), ``AudioStats``, ``ListAutoloadedFunctions``.
 - New: indexed assignment of array elements, ``a[i] = v``, ``d["key"] = v``, ``a[] = v`` (append); reading ``a[i]`` and
   ``a = ArraySet(a, ...)`` no longer copy the whole array: a read or set on 10 / 100 / 1000 elements took
-  5-6 / 14-20 / 95-157 µs, now 0.2 µs; ``ArraySize(a)`` copies nothing, ``a = ArraySort(a)`` sorts in place.
+  5-6 / 14-20 / 95-157 µs, now 0.2 µs; ``ArraySize(a)`` copies nothing, ``a = ArraySort(a)`` sorts in place;
+  an array passed to a script function is copied once (before: 13 times), to a built-in or plugin function twice
+  (before: 9 times); arrays can have more than 32767 elements.
 - New: UTF-8 scripts with BOM: ``Import`` and ``Eval`` accept them, and their file names and texts are taken as UTF-8
   without ``utf8=true``. See :ref:`script encoding <syntax-script-encoding>`.
 - Plugin authors: Linux/macOS core exports only the C API now, use ``AVS_PLUGIN_EXPORT`` with ``-fvisibility=hidden``;
-  the C API loader moved from the installed headers to the ``FilterSDK/c_loader`` samples.
+  the C API loader moved from the installed headers to the ``FilterSDK/c_loader`` samples. Arrays of more than 32767
+  elements: C plugins read them with the API functions (``avs_get_array_size``...), not the struct fields.
+  Interface 15: 16 bit float (half) pixel formats in the API (``CS_YUV420PH``..., ``IsFloat16``, ``IsFloatSample``).
+  The Neo interface (``INeoEnv``, ``PNeoEnv``, used only by the unofficial CUDA plugins) moved out of
+  ``avisynth.h`` into the core (``core/NeoEnvironment.h``); built plugins are not affected.
+- New: 16 bit float (half) formats: ``BlankClip(pixel_type="YUV420PH")``, ``BuildPixelType(bits=16.0)``,
+  ``IsFloat16``, ``IsFloatSample``, ``ConvertBits(16.0)`` and the ``ConvertToXXX`` conversions (to and from 16 bit
+  float); every built-in filter takes them (the 32 bit float result, rounded once). Plugins get them as they are.
 - Windows packages: the default build is for Windows 10 and later, Windows 7 has its own ``_win7`` installer; the XP
   installer installs its VC++ redistributable now (it never did); no ``DevIL.dll`` in the system folder any more;
   every x86/x64 installer also comes without the bundled VC++ redistributable (``_no_vcredist``).
 
 Additions, changes
 ~~~~~~~~~~~~~~~~~~
+- 16 bit float (half) formats (interface 15): format names ``YUV420PH`` ... ``RGBPH``, ``RGBAPH``, ``YH``,
+  ``YAH`` and ``F16`` aliases (``YUV420PF16``, ``YF16``...); :doc:`BuildPixelType <corefilters/buildpixeltype>`
+  ``bits=16.0``; :doc:`BlankClip <corefilters/blankclip>` makes them; ``IsFloat16`` and ``IsFloatSample``
+  (:doc:`clip properties <syntax/syntax_clip_properties>`). :doc:`ConvertBits <corefilters/convertbits>` and
+  :doc:`ConvertToXXX <corefilters/convert>`: ``bits=16.0`` and 16 bit float sources;
+  :doc:`ColorBars <corefilters/colorbars>` and :doc:`Version <corefilters/version>`: 16 bit float ``pixel_type``.
+  Every built-in filter takes 16 bit float clips: the result is the filter's 32 bit float result, rounded once to
+  16 bit float (x86 F16C/AVX-512 and ARM64 NEON code, bit-identical to C); filters that only move samples keep
+  them. :doc:`Expr <corefilters/expr>` reads and writes 16 bit float (``format="YUV420PH"`` too),
+  :doc:`Overlay <corefilters/overlay>` ``output="YUV420PH"``; :doc:`ShowRed, ShowY etc. <corefilters/showalpha>`,
+  :doc:`MergeRGB <corefilters/mergergb>` give 16 bit float formats from 16 bit float sources. The runtime functions
+  (AverageLuma, the *Difference* functions, YPlaneMax..., PlaneMinMaxStats) give the values of the 32 bit float
+  copy. Plugins get 16 bit float clips as they are.
+- RGBAdjust, 32 bit float: channels with gamma 1 (the default) skip ``pow``; same output, 4-11x quicker.
+- ConvertBits: 32 bit float range change (``fulls`` != ``fulld``) with AVX2 and AVX-512 code (FMA, up to 1 ULP
+  different from the C/SSE2 code). Whole frames are memory bound (same speed); it is used by the 16 bit float paths.
+  16 bit float range changes (half to half, half to and from 32 bit float) are one fused pass on AVX2/AVX-512 CPUs.
 - Expr, x64, AVX-512 CPUs: AVX-512 (zmm) JIT code, 16 pixels per register and 32 vector registers. Same output as the
   AVX2 code; 1.6-2.3x faster at 1920x1080 (8 bit always, 32 bit float when not memory bound). ``SetMaxCPU("avx2")``
   gives the AVX2 code.
@@ -82,7 +108,20 @@ Additions, changes
 
   Append: the average while the array grows from 0 to n. 3 levels deep (100x10x10): 2.7 ms -> 0.4 µs.
   ``ArraySize(a)`` and ``ArraySort(a)`` of a variable read the stored array (passing an array to a function copied
-  it about five times), and ``a = ArraySort(a)`` sorts it in place; ArraySort: shuffled integers, the rest is the sort.
+  it 9 times), and ``a = ArraySort(a)`` sorts it in place; ArraySort: shuffled integers, the rest is the sort.
+  Function calls: an array argument is copied once, when the variable is read (built-in and plugin functions: twice,
+  the filter keeps its arguments); before 13 times to a script function, 24 when it returned the parameter, 9 to a
+  built-in function; ``b = a`` once instead of 5 times. Values are moved now where a temporary was copied (a
+  core-only move of ``AVSValue``, no interface change: plugins receive the same arguments). Per call at
+  10 / 100 / 1000 elements: ``f(a)`` 5.9 / 18 / 119 µs -> 4.9 / 4.9 / 15 µs, ``IsArray(a)`` 4.5 / 14 / 76 µs ->
+  3.5 / 4.9 / 21 µs, ``b = a`` 0.5 / 3.5 / 32 µs -> 0.2 / 0.9 / 9 µs.
+  Arrays of more than 32767 elements: an array level can have up to 2147483646 elements (memory permitting), the
+  "array size limit (32767)" errors are gone. Up to 32767 elements nothing changes for plugins; a larger array has
+  the internal type ``'A'`` (the size field is 16 bit) and is an array for the interface: C++ ``IsArray``,
+  ``ArraySize``, ``GetType``, ``operator[]`` (C++ plugins need no rebuild), C ``avs_val_is_array``,
+  ``avs_get_array_size``, ``avs_get_array_elt``, ``avs_val_get_type``. Reading the ``AVS_Value`` fields directly
+  (inline ``avs_is_array``, ``avs_array_size``) shows no array. AviSynth 2.5 and pre-V11 C plugins get an error
+  when such an array is passed to them. See :ref:`avs_get_array_size <c_avs_get_array_size>`.
   See :doc:`Arrays <script_ref/script_ref_arrays>`.
 - UTF-8 scripts with BOM: a script file or text that starts with a UTF-8 BOM is a UTF-8 script. ``Import`` (before:
   refused on Windows) and ``Eval`` (before: syntax error, also ``Import`` on Linux/macOS) skip the BOM. In such a script
@@ -160,6 +199,15 @@ Build environment, Interface
   The Release default is set before ``project()`` now, and CMake's default ``/EHsc`` is removed (the targets use
   ``/EHa``). The Visual Studio generator and GCC/Clang were not affected. The Release default of 3.7.5 never worked
   for MSVC; both existed since the CMake build has /EHa.
+- Interface version 15: 16 bit float (half precision) samples, the first step of Float16 support. Sample bits code 3
+  (``CS_Sample_Bits_F16``), the formats ``CS_YUV444PH``, ``CS_YUV422PH``, ``CS_YUV420PH``, ``CS_YUV440PH``,
+  ``CS_YUV411PH``, ``CS_YUV410PH``, ``CS_YH``, ``CS_RGBPH``, ``CS_RGBAPH``, ``CS_YUVA444PH`` ... ``CS_YUVA410PH``,
+  ``CS_YAH`` (C: ``AVS_CS_xxx``). ``BitsPerComponent()`` is 16 and ``ComponentSize()`` 2 for them, as for 16 bit
+  integer: new ``VideoInfo::IsFloat16`` and ``IsFloatSample`` (C: ``avs_is_float16``, ``avs_is_float_sample``)
+  tell the sample type. Frames of these formats can be created. ``avisynth_c.h``: ``AVSC_HEADER_INTERFACE_VERSION``
+  macro; C API loader: ``has_at_least_v15``. Script names ``YUV420PH`` ... ``RGBPH``, ``RGBAPH``, ``YH``, ``YAH``, and
+  aliases like the F32 ones: ``YUV420PF16`` ... ``RGBPF16``, ``YF16``, ``YAF16``. No conversions or filters yet.
+  See :ref:`API V15 <api_v15_whats_new>`.
 - Fix: MinGW/llvm-mingw builds (Windows ARM64, GCC x86/x64) had no version resource in ``AviSynth.dll``, so the
   File and Product version showed n/a. The resource is now compiled for MinGW too, as it is for MSVC. Its copyright
   sign is written as ``(C)``, because llvm-rc rejects the cp1252 character. Existed since 3.4.0.
@@ -219,6 +267,20 @@ the output of the different CPU paths, then analysed and fixed with AI tools. So
 
 Bugs in normal use
 ^^^^^^^^^^^^^^^^^^
+- Fix: :doc:`SkewRows <corefilters/skewrows>`, above 8 bit: the padding of the last line was byte 128 (10-14 bit:
+  out of range, 32 / 16 bit float: black); now mid grey for every format. Existed since 2016 (Y16 / Y32 input).
+- Fix: :doc:`BlankClip <corefilters/blankclip>`, :doc:`AddBorders <corefilters/addborders>`,
+  :doc:`LetterBox <corefilters/letterbox>`, YUVA 10-16 bit: the alpha of ``color`` was shifted, not full range
+  (an opaque $FF gave 65280 at 16 bit); now 255 gives the maximum, as for RGB(A), 32 bit float and ConvertBits.
+  Existed since the 10-16 bit formats (2016).
+- Fix: VirtualDub filter proxy, 32 bit float input: the error message said "colorspaces are supported".
+  Existed since 3.4.0.
+- Fix: FlipVertical, FlipHorizontal on Y+Alpha (YA) clips: the alpha plane was not copied, it held garbage.
+  Existed since 3.7.6 (new YA formats).
+- Fix: ColorKeyMask, 32 bit float: every color darker than the key color was keyed (only the upper side of the
+  tolerance was checked). Existed since r2487.
+- Fix: MultiOverlay on Y+Alpha (YA) clips stopped with an error ("GetPlaneWidthSubsampling not available").
+  Existed since 3.7.4.
 - Fix: a clip made on one host thread while another host thread was inside a frame request (AvsPmod editing a
   script while a frame was still being drawn) got no frame caches at all: the frames read by its filter
   constructors were recalculated over and over, the refresh did not return for minutes, and playback stayed slow
@@ -247,6 +309,18 @@ Bugs in normal use
 - Fix: near the ``SetMemoryMax`` limit, a growing cache took a slot from the least recently used cache using its own
   size instead of the other cache's size, so the other cache shrank too much or not at all. Existed since AviSynth+
   MT (2014).
+- Fix: a GUI play loop longer than the frames fitting under ``SetMemoryMax`` froze (AvsPmod, 800 frames of QTGMC
+  resized to 1080p: 0.5-0.9 s per frame from the 3rd round, 6.4 GB at the 4 GB default limit). The last created
+  cache (the GUI's display output) was never shrunk, caches grew for loops they could never hold, and every
+  allocation over the limit took a slot from every cache. Now the loop is cached where it fits (2.9 ms per frame,
+  2.5 GB; ``SetMemoryMax(1024)``: 3.3 ms, 680 MB); the limit stays soft for temporal windows. Existed since 3.4.0.
+- Fix: Windows builds made with MinGW GCC or llvm-mingw (the ARM64 release among them) reported 4 physical CPU cores
+  on any machine, so ``Prefetch()`` without a thread count used 5 threads. MSVC builds counted the cores of one
+  processor group only (at most 64 logical CPUs). Now every Windows build counts the cores of all groups. Existed
+  since 2016 (GCC builds of the core).
+- Fix: on Linux the physical CPU core count was too low on multi-socket machines and some ARM big.LITTLE chips
+  (cores with the same core number in another socket or cluster were counted once). Now the cores are counted from
+  the kernel's per-core CPU lists. Existed since 3.6.0.
 - Fix: the ``$PluginFunctions$`` list, read by tools such as AVSMeter, split the function names of a plugin whose DLL
   file name contains spaces (e.g. ``TimeStretch 泳装 ű.dll`` gave the entries ``泳装`` and ``ű_TimeStretch``). The
   space is written as ``_`` in the listed name now, so every entry stays one token and the pairs stay aligned.
@@ -293,6 +367,9 @@ Bugs in normal use
 - Fix: Linux/macOS/BSD: ``ListAutoloadDirs`` listed the system plugin folder twice (and autoload scanned it twice)
   when an ``LD_LIBRARY_PATH`` entry was the core's install folder. ``AddAutoloadDir`` now keeps a folder only once:
   added again at the end it is ignored, with ``toFront=true`` it is moved to the front. Existed since 3.7.4.
+- Fix: Layer (Add, Subtract, Mul, Fast) on subsampled YUV with an odd ``x`` or ``y`` inside the base: the last
+  partial chroma column/row read past the overlay's chroma and alpha planes (crash). Those reads now get the
+  overlay's edge samples, as Overlay clamps its mask. Existed since 3.7.6.
 - Fix: non-Intel builds (aarch64): crash in YUV with alpha to RGB when the bit depth changes, e.g. ``ConvertToRGB32`` from
   10-16 bit or 32 bit float YUVA, or ``ConvertToPlanarRGBA(bits=8)``. Existed since 3.7.6.
 - Fix: YUV to planar RGB (and RGB to YUV/Y) conversion from 8-16 bit to 32 bit float, AVX2: memory
@@ -416,6 +493,9 @@ Same output on every CPU, OS and compiler
 The C, the x86 SIMD and the aarch64 NEON paths, or two runs of the same script, gave different output. Found by
 comparing them, and by the sanitizer builds (planes left unset kept the content of a reused frame buffer).
 
+- Fix: :doc:`Expr <corefilters/expr>` ``%`` (modulo) in the JIT (x86 and aarch64) was wrong when the quotient
+  ``x/d`` was 2^24 or more, even in its sign, and differed from the C path. Now exact everywhere, the same as
+  ``fmodf``; an infinite divisor gives ``x`` (was NaN). Existed since r2574.
 - Fix: ``Tone()`` (Sine, Square, Triangle, Sawtooth): the samples depended on how the audio was requested. The phase
   was accumulated sample by sample from the start of each request, so one long ``GetAudio`` and smaller requests, or
   a seek, gave different last float bits. The phase is now computed from the absolute sample position,
@@ -450,8 +530,8 @@ Some were found by AddressSanitizer (ASan) builds: memory access outside the fra
 loop. Most need an unusual parameter or input.
 
 - Fix: ``ArrayAdd``, ``ArrayIns`` and ``ArraySet`` with a new dictionary key past 32767 elements stored a negative
-  array size (the size is a 16 bit number): crash at the next use. Now an error: "the array size limit (32767) is
-  reached". Existed since 3.6.0.
+  array size (the size is a 16 bit number): crash at the next use. Now arrays can have more than 32767 elements
+  (see Arrays above). Existed since 3.6.0.
 - Fix: TimeStretch with 17-32 audio channels crashed the host (any ``tempo``, ``rate`` or ``pitch``, unless
   ``aa=0``): SoundTouch's anti-alias filter wrote past a stack buffer of 16 channels. Fixed upstream in
   SoundTouch 2.4.1, which the release builds use now. More than 32 channels (the SoundTouch limit): a clear
@@ -521,6 +601,8 @@ Undefined behaviour (UB): an operation whose result the C++ standard leaves open
 integer or a shift by 32 bits; the compiler may do anything. Here the result was not used or was the same on the
 tested platforms. Some were found by UndefinedBehaviorSanitizer (UBSan) builds.
 
+- Fix: resizers: a target width that does not fit the chroma subsampling gave "destination height must be a
+  multiple of"; it says width now. Existed since AviSynth+ r1555 (2013).
 - Fix: ResampleAudio: the input kept from the previous request was moved with ``memcpy`` on overlapping memory
   (``memmove`` now). Output unchanged. Existed since 2005.
 - Fix: ``AudioSamplesFromFrames`` (used by Trim, AudioDub, BlankClip, AssumeFPS and others): the 64 bit product of
@@ -567,6 +649,10 @@ Optimizations
   of the bitmap. About 20-35% quicker (19 lines of text, frame copies excluded) without halo and fading.
 - Optimization: Subtitle (gdi=true) on subsampled formats and YUY2: the chroma mask rows are prepared once per rendered
   text, not on every frame over the full width. Same output; three Subtitles on 1080p YV12 0.44 -> 0.29 ms per frame.
+- Optimization: Blur, Sharpen on planar formats: the vertical and horizontal passes run in one filter on strips of
+  rows that stay in the cache. Same output, 2-2.5x quicker (4K 4:2:0 8 bit, one thread: 186 -> 450 fps).
+- Optimization: Blur, Sharpen on planar formats: AVX2 32 bit float and AVX-512 8-32 bit code paths (float: FMA, up
+  to 1 ulp off the C output). 4K 4:2:0 32 bit float, one thread: 108 -> 133 (AVX2) / 150 fps (AVX-512).
 - Optimization: x86 SSE2 (no SSE4.1) emulation of unsigned 16 bit min/max (Limiter, Blur/Sharpen, 10-14 bit
   resizers) and the pack + clamp-to-limit in the MSVC SSE2 build of the C resizer: fewer instructions.
 - Optimization: planar YUV <-> RGB conversions, C path (aarch64, no SIMD), exact 16 bit integer calculation: int32

@@ -112,6 +112,29 @@ private:
   int half_amount;
 };
 
+class AdjustFocusHV : public GenericVideoFilter
+/**
+  * Planar Blur/Sharpen: AdjustFocusV, then AdjustFocusH, both in one filter on strips of rows (see focus.cpp)
+ **/
+{
+public:
+  AdjustFocusHV(double _amountH, double _amountV, bool _doH, bool _doV, PClip _child, IScriptEnvironment* env);
+  PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override;
+
+  int __stdcall SetCacheHints(int cachehints, int frame_range) override {
+    AVS_UNUSED(frame_range);
+    return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+  }
+
+private:
+  const double amountH, amountV; // 2^amount, as amountd of AdjustFocusH / AdjustFocusV
+  int half_amountH, half_amountV;
+  const bool doH, doV;
+  size_t l2_cache_size; // AEP_CACHESIZE_L2, 0: unknown
+
+  PVideoFrame GetFrameHalf(PVideoFrame& src, PVideoFrame& dst, IScriptEnvironment* env);
+};
+
 AVSValue __cdecl Create_Sharpen(AVSValue args, void*, IScriptEnvironment* env);
 AVSValue __cdecl Create_Blur(AVSValue args, void*, IScriptEnvironment* env);
 
@@ -141,8 +164,9 @@ private:
     planeInfo planes[4];
     int plane_count; // number of valid planes[] entries, 0: nothing to process
     int64_t scenechange; // full-frame SAD threshold ~8K needs int64
-    int pixelsize;
+    int pixelsize; // 16 bit float: 4, the 32 bit float code on widened rows
     int bits_per_pixel;
+    bool is_half;
 
 // YUY2:
   const unsigned luma_threshold, chroma_threshold;

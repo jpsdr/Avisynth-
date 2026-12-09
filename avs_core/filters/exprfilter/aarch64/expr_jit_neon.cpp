@@ -107,7 +107,7 @@ constexpr int pool[POOL_SIZE] = {
   X(atan2_rmul, 0x3ccb7ddau) X(atan2_radd, 0x3e3f4c37u) X(atan2_tmul, 0xbdc0b66du) X(atan2_tadd, 0xbeaa0d0au) \
   X(atan2_halfpi, 0x3fc90fdbu) X(atan2_pi, 0x40490fdbu) \
   X(tan_2_over_pi, 0x3f22f983u) X(tan_c0, 0x3eaaaa6fu) X(tan_c1, 0x3e0896ddu) X(tan_c2, 0x3d5ac5b2u) \
-  X(tan_c3, 0x3cc8225cu) X(tan_c4, 0x3b4c6f37u) X(tan_c5, 0x3c19c679u)
+  X(tan_c3, 0x3cc8225cu) X(tan_c4, 0x3b4c6f37u) X(tan_c5, 0x3c19c679u)   X(f2p24, F(16777216.0f)) X(f2p23, F(8388608.0f)) X(inf, 0x7F800000u) X(f100, F(100.0f)) X(int23, 23u)
 
 #define MC_ENUM(name, value) mc_##name,
 enum MathConstant { MC_LIST(MC_ENUM) mc_count };
@@ -134,7 +134,7 @@ const uint32_t* mathTable() {
 int mathScratch(uint32_t op) {
   switch (op) {
   case opSin: case opCos: case opTan: return 2; // M(0..4)
-  case opFmod: return 1;                        // M(0..3)
+  case opFmod: return 7;                        // M(0..9)
   case opExp: return 2;                         // M(0..4)
   case opLog: return 3;                         // M(0..5)
   case opPow: return 4;                         // M(0..6): log and exp from M(1); + lanes - 1
@@ -161,8 +161,8 @@ float storeMax(uint32_t op) {
 // change of the stack depth; false: the operation is not supported
 bool stackEffect(uint32_t op, int& effect) {
   switch (op) {
-  case opLoadSrc8: case opLoadSrc16: case opLoadSrcF32:
-  case opLoadRelSrc8: case opLoadRelSrc16: case opLoadRelSrcF32:
+  case opLoadSrc8: case opLoadSrc16: case opLoadSrcF32: case opLoadSrcF16:
+  case opLoadRelSrc8: case opLoadRelSrc16: case opLoadRelSrcF32: case opLoadRelSrcF16:
   case opLoadConst:
   case opLoadSpatialX: case opLoadSpatialY:
   case opLoadInternalVar: case opLoadFramePropVar: case opLoadVar:
@@ -181,19 +181,19 @@ bool stackEffect(uint32_t op, int& effect) {
   case opAnd: case opOr: case opXor:
   case opPow: case opAtan2: case opFmod:
   case opStoreVarAndDrop1:
-  case opStore8: case opStore10: case opStore12: case opStore14: case opStore16: case opStoreF32:
+  case opStore8: case opStore10: case opStore12: case opStore14: case opStore16: case opStoreF32: case opStoreF16:
     effect = -1;
     return true;
   case opTernary: case opClip:
     effect = -2;
     return true;
-  default: // asin, acos, atan, half float
+  default: // asin, acos, atan
     return false;
   }
 }
 
 bool isRelativeLoad(uint32_t op) {
-  return op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32;
+  return op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32 || op == opLoadRelSrcF16;
 }
 
 class Generator {
@@ -362,7 +362,8 @@ private:
     if (usesX)
       xRampReg = pool[used++];
 
-    // 8/16 bit source rows with at least two relative loads, as many as fit
+    // 8/16 bit source rows with at least two relative loads, as many as fit. Not 16 bit float: hoisting its rows
+    // (fcvtl in place of uxtl + ucvtf) measured the same on the RPi 5, 4K "x[-1,0] x[1,0] + x 2 * + 0.25 *" 15.9 ms
     for (const ExprOp& op : ops) {
       if (op.op != opLoadRelSrc8 && op.op != opLoadRelSrc16)
         continue;
@@ -459,7 +460,14 @@ private:
   }
 
   // the bytes (8 bit) or words in vtmp: 8 values for two lanes, 4 for one
-  void widen(const Item& r, int i, bool pair, int bytesPerPixel) {
+  // half: 16 bit float pixels in vtmp, converted to float (fcvtl, fcvtl2: exact), not integers
+  void widen(const Item& r, int i, bool pair, int bytesPerPixel, bool half = false) {
+    if (half) {
+      e.fcvtl(V{ r[i] }, vtmp);
+      if (pair)
+        e.fcvtl2(V{ r[i + 1] }, vtmp);
+      return;
+    }
     if (bytesPerPixel == 1)
       e.uxtl(vtmp, vtmp, a64::B8);
     e.uxtl(V{ r[i] }, vtmp, a64::H16);
@@ -467,8 +475,8 @@ private:
       e.uxtl2(V{ r[i + 1] }, vtmp, a64::H16);
   }
 
-  // pixels at xptr as float; bytesPerPixel 1, 2 (unsigned integers) or 4 (float)
-  void loadAtPointer(const Item& r, int ln, int bytesPerPixel) {
+  // pixels at xptr as float; bytesPerPixel 1, 2 (unsigned integers) or 4 (float); half: 2 byte 16 bit floats
+  void loadAtPointer(const Item& r, int ln, int bytesPerPixel, bool half = false) {
     if (bytesPerPixel == 4) {
       for (int i = 0; i < ln; i++)
         e.ldr(a64::Q128, V{ r[i] }, xptr, 16 * i);
@@ -478,10 +486,11 @@ private:
       const bool pair = i + 1 < ln; // 8 pixels in one load, else 4
       const a64::Elem size = bytesPerPixel == 1 ? (pair ? a64::D64 : a64::S32) : (pair ? a64::Q128 : a64::D64);
       e.ldr(size, vtmp, xptr, 4 * bytesPerPixel * i);
-      widen(r, i, pair, bytesPerPixel);
+      widen(r, i, pair, bytesPerPixel, half);
     }
-    for (int i = 0; i < ln; i++)
-      e.ucvtf(V{ r[i] }, V{ r[i] });
+    if (!half)
+      for (int i = 0; i < ln; i++)
+        e.ucvtf(V{ r[i] }, V{ r[i] });
   }
 
   // d = n + value
@@ -565,7 +574,7 @@ private:
   }
 
   // gather one group pixel by pixel; xptr: the current position in the source row
-  void gather(const ExprOp& op, const Item& r, int ln, int bytesPerPixel) {
+  void gather(const ExprOp& op, const Item& r, int ln, int bytesPerPixel, bool half = false) {
     const int shift = bytesPerPixel == 4 ? 2 : bytesPerPixel - 1;
     const a64::Elem elem = bytesPerPixel == 1 ? a64::B8 : bytesPerPixel == 2 ? a64::H16 : a64::S32;
     e.ldr(wx, rwptrs, 8 * RWPTR_START_OF_XCOUNTER);
@@ -581,10 +590,10 @@ private:
         // 8 pixels (two lanes) or 4 are collected in vtmp, then widened
         e.ld1lane(elem, vtmp, k & 7, xaddr);
         if ((k & 7) == 7 || k == count - 1)
-          widen(r, k / 8 * 2, (k & 7) == 7, bytesPerPixel);
+          widen(r, k / 8 * 2, (k & 7) == 7, bytesPerPixel, half);
       }
     }
-    if (bytesPerPixel != 4)
+    if (bytesPerPixel != 4 && !half)
       for (int i = 0; i < ln; i++)
         e.ucvtf(V{ r[i] }, V{ r[i] });
   }
@@ -604,7 +613,8 @@ private:
         return;
       }
     }
-    const int bytesPerPixel = op.op == opLoadRelSrc8 ? 1 : op.op == opLoadRelSrc16 ? 2 : 4;
+    const int bytesPerPixel = op.op == opLoadRelSrc8 ? 1 : (op.op == opLoadRelSrc16 || op.op == opLoadRelSrcF16) ? 2 : 4;
+    const bool half = op.op == opLoadRelSrcF16;
     const Row* row = op.dy != 0 ? findRow(op) : nullptr;
     loadPointer(RWPTR_START_OF_INPUTS + op.e.ival);
     if (row) {
@@ -616,7 +626,7 @@ private:
       // like a normal load, no horizontal border (groupBody checked the whole group)
       if (op.dx != 0)
         addConstant(xptr, xptr, op.dx * bytesPerPixel);
-      loadAtPointer(r, ln, bytesPerPixel);
+      loadAtPointer(r, ln, bytesPerPixel, half);
       convert(op.conv, r, ln);
     }
     else {
@@ -631,12 +641,12 @@ private:
         e.cmp(windex, wb1);
         e.b(a64::HI, edge); // unsigned: negative too
         addConstant(xptr, xptr, op.dx * bytesPerPixel);
-        loadAtPointer(r, ln, bytesPerPixel);
+        loadAtPointer(r, ln, bytesPerPixel, half);
         convert(op.conv, r, ln);
         e.b(done);
       }
       e.bind(edge);
-      gather(op, r, ln, bytesPerPixel);
+      gather(op, r, ln, bytesPerPixel, half);
       convert(op.conv, r, ln);
       if (op.bc == borderConstant) { // off screen pixels: the filler, not converted
         e.ldr(wx, rwptrs, 8 * RWPTR_START_OF_XCOUNTER);
@@ -815,15 +825,18 @@ private:
       switch (op.op) {
       case opLoadSrc8:
       case opLoadSrc16:
-      case opLoadSrcF32: {
+      case opLoadSrcF32:
+      case opLoadSrcF16: {
         const Item r = push(ln);
         loadPointer(RWPTR_START_OF_INPUTS + op.e.ival);
-        loadAtPointer(r, ln, op.op == opLoadSrc8 ? 1 : op.op == opLoadSrc16 ? 2 : 4);
+        loadAtPointer(r, ln, op.op == opLoadSrc8 ? 1 : (op.op == opLoadSrc16 || op.op == opLoadSrcF16) ? 2 : 4,
+          op.op == opLoadSrcF16);
         break;
       }
       case opLoadRelSrc8:
       case opLoadRelSrc16:
       case opLoadRelSrcF32:
+      case opLoadRelSrcF16:
         loadRelative(op, ln);
         break;
       case opLoadConst: {
@@ -955,6 +968,20 @@ private:
         loadPointer(RWPTR_START_OF_OUTPUT);
         for (int i = 0; i < ln; i++)
           e.str(a64::Q128, V{ r[i] }, xptr, 16 * i);
+        release(r, ln);
+        break;
+      }
+      case opStoreF16: {
+        // fcvtn: round by FPCR.RMode, to nearest even by default, as the C code (float_to_half) and x86 vcvtps2ph
+        const Item r = pop();
+        loadPointer(RWPTR_START_OF_OUTPUT);
+        for (int i = 0; i < ln; i += 2) {
+          const bool pair = i + 1 < ln; // 8 halves in one store, else 4
+          e.fcvtn(vtmp, V{ r[i] });
+          if (pair)
+            e.fcvtn2(vtmp, V{ r[i + 1] });
+          e.str(pair ? a64::Q128 : a64::D64, vtmp, xptr, 8 * i);
+        }
         release(r, ln);
         break;
       }
@@ -1311,23 +1338,105 @@ private:
     e.and_(y, y, mask);     // (0, 0): NaN to 0
   }
 
-  // x = fmod(x, d), the sign of x; NaN for d = 0
+  // r = r - q*D, exact when r/D < 2^24 (fused, single rounding); q is trunc(r/D), maybe one too big: r < 0: r += D
+  void fmodRest(V r, V q, V D, V t) {
+    e.fmls(r, q, D);
+    e.fcmlt0(t, r);
+    e.and_(t, t, D);
+    e.fadd(r, r, t);
+  }
+
+  // wb1 = nonzero when any element of the mask m is set (t: scratch)
+  void anySet(V m, V t) {
+    e.xtn(t, m, a64::S32);
+    e.xtn(t, t, a64::H16);
+    e.fmov(wb1, t);
+  }
+
+  // x = fmod(x, d), the same as C fmodf (sign of x; NaN for d = 0, x inf or NaN; x for d inf); d is clobbered.
+  // As the x86 fmod_ps_avx: exact while |x/d| < 2^24; lanes with a larger quotient (rare) are reduced in a loop by
+  // D = |d|*2^k, a multiple of |d| with |r|/D < 2^24: every round is exact, at most 12 rounds.
   void fmodPs(V x, V d) {
-    const V ax = M(0), ad = M(1), q = M(2), t = M(3);
+    const V ax = M(0), ad = d, q = M(1), r = M(2), t = M(3), t2 = M(4), adp = M(5), e23 = M(6), kf = M(7), Dk = M(8);
+    a64::Emitter::Label loop = e.newLabel(), end = e.newLabel();
     mc(t, mc_absmask);
     e.and_(ax, x, t);
     e.and_(ad, d, t);
     e.fdiv(q, ax, ad);
+    // large quotient, x finite, d > 0 (NaN fails the compares)
+    mc(t2, mc_f2p24);
+    e.fcmge(t, q, t2);
+    mc(t2, mc_inf);
+    e.fcmgt(t2, t2, ax);
+    e.and_(t, t, t2);
+    e.fcmgt0(t2, ad);
+    e.and_(t, t, t2);
     e.frintz(q, q);
-    e.fmls(ax, q, ad);      // single rounding: exact
-    e.fcmlt0(q, ax);
-    e.and_(q, q, ad);
-    e.fadd(ax, ax, q);      // negative remainder
-    e.fcmeq0(ad, ad);       // d == 0
+    e.orr(r, ax, ax);
+    fmodRest(r, q, ad, t2);
+    anySet(t, t2);
+    e.cbz(wb1, end);
+    // only finite d > 0 and finite x take part, the others: r = 0 by d = 1 (the result is set below)
+    mc(t2, mc_inf);
+    e.fcmgt(t, t2, ax);
+    e.fcmgt(q, t2, ad);
+    e.and_(t, t, q);
+    e.fcmgt0(q, ad);
+    e.and_(t, t, q);
+    e.and_(r, ax, t);
+    mc(adp, mc_one);
+    e.bit(adp, ad, t);
+    // biased exponent of |d| + 23; a denormal |d| * 2^23 is normal and has it in its exponent field
+    e.ushr4s(e23, adp, 23);
+    mc(t2, mc_int23);
+    e.add4s(e23, e23, t2);
+    mc(t2, mc_f2p23);
+    e.fmul(t2, adp, t2);
+    e.ushr4s(t2, t2, 23);
+    mc(q, mc_min_norm_pos);
+    e.fcmgt(q, q, adp);
+    e.bit(e23, t2, q);
+    e.bind(loop);
+    // k = exponent(r) - exponent(d) - 23, at least 0: D = |d| * 2^k (three powers of two, k can be up to 277)
+    e.ushr4s(kf, r, 23);
+    e.sub4s(kf, kf, e23);
+    e.scvtf(kf, kf);
+    e.fcmgt0(t, kf); // another round needed after this one
+    e.zero(q);
+    e.fmax(kf, kf, q);
+    e.orr(Dk, adp, adp);
+    for (int i = 0; i < 3; i++) {
+      if (i < 2) {
+        mc(t2, mc_f100);
+        e.fmin(t2, kf, t2);
+        e.fsub(kf, kf, t2);
+      }
+      else
+        e.orr(t2, kf, kf);
+      e.fcvtzs(t2, t2);
+      mc(q, mc_c7F);
+      e.add4s(t2, t2, q);
+      e.shl4s(t2, t2, 23);
+      e.fmul(Dk, Dk, t2);
+    }
+    e.fdiv(q, r, Dk);
+    e.frintz(q, q);
+    fmodRest(r, q, Dk, t2);
+    anySet(t, t2);
+    e.cbnz(wb1, loop);
+    e.bind(end);
     mc(t, mc_signmask);
-    e.and_(x, x, t);
-    e.orr(x, x, ax);
-    e.orr(x, x, ad);
+    e.and_(q, x, t);
+    e.orr(q, q, r); // sign of x
+    mc(t2, mc_inf);
+    e.fcmeq(t, ad, t2);
+    e.bit(q, x, t); // d inf: x
+    e.fcmgt(t, t2, ax); // x finite
+    e.fcmeq(t2, ad, ad); // d not NaN
+    e.and_(t, t, t2);
+    e.fcmeq0(t2, ad); // d == 0
+    e.orr(q, q, t2);
+    e.orn(x, q, t); // NaN
   }
 
   // output pointer, xcounter and input pointers: one entry each in rwptrs

@@ -43,11 +43,14 @@
 #include <unordered_set>
 #include "bitblt.h"
 #include "FilterConstructor.h"
+#include "float16_wrap.h"
+#include <unordered_map>
 #include "PluginManager.h"
 #include "../filters/conditional/conditional_reader.h"
 #include "MappedList.h"
 #include <chrono>
 #include <vector>
+#include <cstring>
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -256,6 +259,84 @@ const AVSFunction* const builtin_functions[] = {
                          Exprfilter_filters
 };
 
+// ---- 16 bit float: the central float32 wrap of the built-in functions (core/float16_wrap.h) ----
+// Default mode per table; the name lists below override it. Wrap is the safe default: a table or a new
+// function not listed here gets 32 bit float when its input is 16 bit float.
+static const struct { const AVSFunction* table; Float16WrapMode mode; } float16_table_modes[] = {
+  { Audio_filters, Float16WrapMode::None },          // audio only, video passed through
+  { Script_functions, Float16WrapMode::None },       // properties (Width, PixelType, IsFloat16...), Eval, Prefetch...
+  { Plugin_functions, Float16WrapMode::None },
+  { Cache_filters, Float16WrapMode::None },
+  { FilterGraph_filters, Float16WrapMode::None },
+  { Device_filters, Float16WrapMode::None },
+  { Debug_filters, Float16WrapMode::None },          // Null, Echo, Preroll: pass frames through
+  { Turn_filters, Float16WrapMode::None },           // moves 2 byte samples
+  { Swap_filters, Float16WrapMode::None },           // plane filters: 16 bit float output formats and fill values
+  { Field_filters, Float16WrapMode::None },          // moves fields, rows, columns, frames (Bob: the resizers, native)
+  { Fps_filters, Float16WrapMode::None },            // frame selection; ConvertFPS: 16 bit float weighted merge (Merge's)
+  { Source_filters, Float16WrapMode::None },         // BlankClip, ColorBars: native; Version: below
+  { Conditional_filters, Float16WrapMode::None },    // select / evaluate / write props: no pixel work (propShow: Text)
+  { Conditional_funtions_filters, Float16WrapMode::None }, // statistics: 16 bit float read as its 32 bit float copy
+  { Convert_filters, Float16WrapMode::None },        // ConvertBits, ConvertToXXX: native (convert_float16_wrap); ConvertBackToYUY2: calls ConvertToYUY2
+  { Resample_filters, Float16WrapMode::None },       // resizers: 16 bit float loads / stores around the 32 bit float code
+  { Merge_filters, Float16WrapMode::None },          // Merge, MergeChroma, MergeLuma: 16 bit float loads / stores
+  { Levels_filters, Float16WrapMode::None },         // Levels, Limiter, RGBAdjust: per plane tables; Tweak, MaskHS: 32 bit float code on 16 bit float loads / stores
+  { Color_filters, Float16WrapMode::None },          // ColorYUV: per plane tables
+  { Greyscale_filters, Float16WrapMode::None },      // Greyscale: YUV per plane tables, RGB the wrap's steps inside
+  { Layer_filters, Float16WrapMode::None },          // Layer: window only; ResetMask, Invert: tables; MergeRGB, Show*: copy;
+                                                     // Mask, ColorKeyMask, Subtract: 32 bit float code on widened rows
+  { Text_filters, Float16WrapMode::None },           // Text, Subtitle, Show*, Info: text rectangle only; ShowCRC32: CRC of the 16 bit float bytes; Compare: no float
+  { Transform_filters, Float16WrapMode::None },      // Flip*, Crop: move bytes; AddBorders, Letterbox: 16 bit float fill (r=: the resizers)
+  { Combine_filters, Float16WrapMode::None },        // Stack*, ShowFiveVersions, MultiOverlay: move bytes; Animate, ApplyRange: call by name
+  { Resize_filters, Float16WrapMode::None },         // ReduceBy2 (all 3): 32 bit float code on widened rows, one rounding
+  { Misc_filters, Float16WrapMode::None },           // SkewRows: moves bytes, mid grey 16 bit float fill; the others: YUY2 only
+  { Convolution_filters, Float16WrapMode::None },    // GeneralConvolution: 32 bit float code on a ring of widened rows
+  { Edit_filters, Float16WrapMode::None },           // Trim, Splice, Loop...: move frames; Dissolve, Fade*: 16 bit float weighted merge
+  { Focus_filters, Float16WrapMode::None },          // Blur, Sharpen, TemporalSoften: 32 bit float code on widened rows; SpatialSoften: YUY2 only
+  { Histogram_filters, Float16WrapMode::None },      // 32 bit float drawing on the widened source, source part copied; luma: table
+};
+
+struct Float16NameMode { const char* name; Float16WrapMode mode; };
+static const Float16NameMode float16_name_modes[] = {
+  // only move bytes, in tables that compute pixels otherwise
+  { "RemoveAlphaPlane", Float16WrapMode::None },
+  // frame properties: no pixel work
+  { "propGetAny", Float16WrapMode::None }, { "propGetInt", Float16WrapMode::None },
+  { "propGetFloat", Float16WrapMode::None }, { "propGetString", Float16WrapMode::None },
+  { "propGetClip", Float16WrapMode::None }, { "propGetDataSize", Float16WrapMode::None },
+  { "propNumElements", Float16WrapMode::None }, { "propNumKeys", Float16WrapMode::None },
+  { "propGetKeyByIndex", Float16WrapMode::None }, { "propGetType", Float16WrapMode::None },
+  { "propGetAsArray", Float16WrapMode::None }, { "propGetAll", Float16WrapMode::None },
+  // output formats: these read their 16 bit float format themselves
+  { "Version", Float16WrapMode::None },           // 32 bit float text, rounded once (as ColorBars)
+  { "Expr", Float16WrapMode::None },              // loads and stores 16 bit float (format="YUV420PH" too)
+  { "Overlay", Float16WrapMode::None },           // own 32 bit float pre/post, reads its output= itself
+};
+
+Float16WrapInfo GetBuiltinFloat16WrapInfo(const Function* f)
+{
+  // Called for every built-in function call (script loops too): one hash lookup. The map is built once from the
+  // tables (built-in functions are used from these arrays directly, Lookup returns the entry): for each entry
+  // its name list mode, else its table mode, else Wrap. Not in the map: a plugin or script function.
+  static const std::unordered_map<const Function*, Float16WrapInfo> modes = [] {
+    std::unordered_map<const Function*, Float16WrapInfo> m;
+    for (const AVSFunction* t : builtin_functions) {
+      Float16WrapInfo table_info{ Float16WrapMode::Wrap };
+      for (const auto& tm : float16_table_modes)
+        if (tm.table == t) table_info = { tm.mode };
+      for (const AVSFunction* e = t; !e->empty(); ++e) {
+        Float16WrapInfo info = table_info;
+        for (const Float16NameMode& nm : float16_name_modes)
+          if (streqi(nm.name, e->name)) { info = { nm.mode }; break; }
+        m.emplace(static_cast<const Function*>(e), info);
+      }
+    }
+    return m;
+  }();
+  const auto it = modes.find(f);
+  return it == modes.end() ? Float16WrapInfo{ Float16WrapMode::None } : it->second;
+}
+
 #if 0
 // Global statistics counters
 struct {
@@ -273,171 +354,69 @@ struct {
 const _PixelClip PixelClip;
 
 
-#ifdef MSVC
-// Helper function to count set bits in the processor mask.
-template<typename T>
-static uint32_t CountSetBits(T bitMask)
-{
-  uint32_t LSHIFT = sizeof(T) * 8 - 1;
-  uint32_t bitSetCount = 0;
-  T bitTest = (T)1 << LSHIFT;
-  uint32_t i;
-
-  for (i = 0; i <= LSHIFT; ++i)
-  {
-    bitSetCount += ((bitMask & bitTest) ? 1 : 0);
-    bitTest /= 2;
-  }
-
-  return bitSetCount;
-}
-#endif
-
 static size_t GetNumPhysicalCPUs()
 {
 #if defined(AVS_WINDOWS)
-#ifdef MSVC
+  // Physical cores of all processor groups, with any compiler (before 3.7.7: MSVC only, the MinGW and llvm-mingw
+  // builds returned 4). GetLogicalProcessorInformationEx (Windows 7+) sees every group; the old
+  // GetLogicalProcessorInformation only the caller's group (at most 64 logical CPUs), kept as the fallback for XP.
+  // Both are looked up at run time; only the leading fields of each record are read (Relationship, then Size for
+  // the variable-size Ex records), so no SDK version guard matters.
+  HMODULE k32 = GetModuleHandleW(L"kernel32");
+  if (k32 == NULL)
+    return 0;
+  typedef BOOL(WINAPI* LPFN_GLPIEX)(LOGICAL_PROCESSOR_RELATIONSHIP, void*, PDWORD);
   typedef BOOL(WINAPI* LPFN_GLPI)(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION, PDWORD);
-  LPFN_GLPI glpi;
-  BOOL done = FALSE;
-  PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer = NULL;
-  PSYSTEM_LOGICAL_PROCESSOR_INFORMATION ptr = NULL;
-  DWORD returnLength = 0;
-  [[maybe_unused]] DWORD logicalProcessorCount = 0;
-  [[maybe_unused]] DWORD numaNodeCount = 0;
-  [[maybe_unused]] DWORD processorCoreCount = 0;
-  [[maybe_unused]] DWORD processorL1CacheCount = 0;
-  [[maybe_unused]] DWORD processorL2CacheCount = 0;
-  [[maybe_unused]] DWORD processorL3CacheCount = 0;
-  [[maybe_unused]] DWORD processorPackageCount = 0;
-  DWORD byteOffset = 0;
-  PCACHE_DESCRIPTOR Cache;
-
-  glpi = (LPFN_GLPI)GetProcAddress(
-    GetModuleHandle(TEXT("kernel32")),
-    "GetLogicalProcessorInformation");
-  if (NULL == glpi)
-  {
-    //    _tprintf(TEXT("\nGetLogicalProcessorInformation is not supported.\n"));
-    return (0);
-  }
-
-  while (!done)
-  {
-    BOOL rc = glpi(buffer, &returnLength);
-
-    if (FALSE == rc)
-    {
-      if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-      {
-        if (buffer)
-          free(buffer);
-
-        buffer = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION)malloc(
-          returnLength);
-
-        if (NULL == buffer)
-        {
-          //          _tprintf(TEXT("\nError: Allocation failure\n"));
-          return (0);
+  DWORD len = 0;
+  if (auto glpiex = (LPFN_GLPIEX)(void*)GetProcAddress(k32, "GetLogicalProcessorInformationEx")) {
+    if (!glpiex(RelationProcessorCore, nullptr, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len != 0) {
+      std::vector<unsigned char> buf(len);
+      if (glpiex(RelationProcessorCore, buf.data(), &len)) {
+        size_t cores = 0;
+        for (DWORD off = 0; off + 2 * sizeof(DWORD) <= len; ) {
+          DWORD rel, size;
+          memcpy(&rel, buf.data() + off, sizeof(DWORD));
+          memcpy(&size, buf.data() + off + sizeof(DWORD), sizeof(DWORD));
+          if (size == 0)
+            break;
+          if (rel == (DWORD)RelationProcessorCore)
+            cores++;
+          off += size;
         }
+        if (cores != 0)
+          return cores;
       }
-      else
-      {
-        //        _tprintf(TEXT("\nError %d\n"), GetLastError());
-        return (0);
-      }
-    }
-    else
-    {
-      done = TRUE;
     }
   }
-
-  ptr = buffer;
-
-  while (byteOffset + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) <= returnLength)
-  {
-    switch (ptr->Relationship)
-    {
-    case RelationNumaNode:
-      // Non-NUMA systems report a single record of this type.
-      numaNodeCount++;
-      break;
-
-    case RelationProcessorCore:
-      processorCoreCount++;
-
-      // A hyperthreaded core supplies more than one logical processor.
-      logicalProcessorCount += CountSetBits<ULONG_PTR>(ptr->ProcessorMask);
-      break;
-
-    case RelationCache:
-      // Cache data is in ptr->Cache, one CACHE_DESCRIPTOR structure for each cache.
-      Cache = &ptr->Cache;
-      if (Cache->Level == 1)
-      {
-        processorL1CacheCount++;
+  if (auto glpi = (LPFN_GLPI)(void*)GetProcAddress(k32, "GetLogicalProcessorInformation")) {
+    len = 0;
+    if (!glpi(nullptr, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len != 0) {
+      std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> buf(len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION) + 1);
+      if (glpi(buf.data(), &len)) {
+        size_t cores = 0;
+        for (size_t i = 0; i < len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION); i++)
+          if (buf[i].Relationship == RelationProcessorCore)
+            cores++;
+        return cores;
       }
-      else if (Cache->Level == 2)
-      {
-        processorL2CacheCount++;
-      }
-      else if (Cache->Level == 3)
-      {
-        processorL3CacheCount++;
-      }
-      break;
-
-    case RelationProcessorPackage:
-      // Logical processors share a physical package.
-      processorPackageCount++;
-      break;
-
-    default:
-      //      _tprintf(TEXT("\nError: Unsupported LOGICAL_PROCESSOR_RELATIONSHIP value.\n"));
-      return (0);
     }
-    byteOffset += sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
-    ptr++;
   }
-
-  /*
-  _tprintf(TEXT("\nGetLogicalProcessorInformation results:\n"));
-  _tprintf(TEXT("Number of NUMA nodes: %d\n"),
-    numaNodeCount);
-  _tprintf(TEXT("Number of physical processor packages: %d\n"),
-    processorPackageCount);
-  _tprintf(TEXT("Number of processor cores: %d\n"),
-    processorCoreCount);
-  _tprintf(TEXT("Number of logical processors: %d\n"),
-    logicalProcessorCount);
-  _tprintf(TEXT("Number of processor L1/L2/L3 caches: %d/%d/%d\n"),
-    processorL1CacheCount,
-    processorL2CacheCount,
-    processorL3CacheCount);
-  */
-
-  free(buffer);
-
-  return processorCoreCount;
-#else
-  return 4; // TODO: GCC on Windows?
-#endif
+  return 0;
 #elif defined(AVS_LINUX)
-  std::set<int> core_ids;
-  for (auto& p : fs::directory_iterator("/sys/devices/system/cpu")) {
-    if (!p.path().filename().string().rfind("cpu", 0)) {
-      std::ifstream ifs(p.path() / "topology/core_id");
-      int core_id;
-      if (ifs) {
-        ifs >> core_id;
-        if (ifs)
-          core_ids.insert(core_id);
-      }
-    }
+  // A core is a distinct thread_siblings_list: the CPUs sharing the core, as the kernel lists them. No ID
+  // numbering is assumed (core_id restarts per package, on some ARM SoCs per cluster, maybe per die).
+  std::set<std::string> cores;
+  std::error_code ec;
+  for (auto& p : fs::directory_iterator("/sys/devices/system/cpu", ec)) {
+    const std::string name = p.path().filename().string();
+    if (name.rfind("cpu", 0) != 0 || name.size() == 3 || name.find_first_not_of("0123456789", 3) != std::string::npos)
+      continue; // cpuN only, not cpufreq, cpuidle
+    std::ifstream ifs(p.path() / "topology/thread_siblings_list");
+    std::string siblings;
+    if (ifs >> siblings) // none: offline CPU
+      cores.insert(siblings);
   }
-  return core_ids.size();
+  return cores.size();
 #elif defined(AVS_MACOS)
   int cpu_cnt = 0;
   size_t cpu_cnt_size = sizeof(cpu_cnt);
@@ -906,7 +885,8 @@ public:
   /* INeoEnv */
   bool Invoke_(AVSValue *result, const AVSValue& implicit_last,
     const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
-    InternalEnvironment* env_thread, bool is_runtime, int script_utf8 = InternalEnvironment::SCRIPT_UTF8_KEEP);
+    InternalEnvironment* env_thread, bool is_runtime, int script_utf8 = InternalEnvironment::SCRIPT_UTF8_KEEP,
+    bool* args_moved = nullptr);
 
   PDevice GetDevice(AvsDeviceType device_type, int device_index) const;
   int SetMemoryMax(AvsDeviceType type, int index, int mem);
@@ -1057,12 +1037,12 @@ private:
 #endif
 
   std::unique_ptr<DeviceManager> Devices;
-  CacheRegistryType CacheRegistry;
-  AvsCache* FrontCache;
+  CacheRegistryType CacheRegistry; // every cache, least recently used first
+  AvsCache* FrontCache; // the cache registered last (Invoke names it); also in CacheRegistry
   VideoFrame* GetNewFrame(size_t vfb_size, size_t margin, Device* device);
   VideoFrame* GetFrameFromRegistry(size_t vfb_size, Device* device);
   void RegisterSubFrameInRegistry(size_t vfb_size, VideoFrameBuffer* vfb, VideoFrame* new_frame);
-  int ShrinkCache(Device* device);
+  int ShrinkCache(Device* device, size_t request);
   void FreeUnusedFrameBuffers(Device* device);
   VideoFrame* AllocateFrame(size_t vfb_size, size_t margin, Device* device);
   std::recursive_mutex memory_mutex;
@@ -1524,28 +1504,28 @@ public:
   AVSValue __stdcall GetVar25(const char* name)
   {
     AVSValue val = GetVar(name);
-    ValueTo32bit(val, false);
+    ValueToCompat32bitNoLargeArrays(val, false);
     return val;
   }
 
   AVSValue __stdcall GetVarDef25(const char* name, const AVSValue& def)
   {
     AVSValue val = GetVarDef(name, def);
-    ValueTo32bit(val, false);
+    ValueToCompat32bitNoLargeArrays(val, false);
     return val;
   }
 
   AVSValue __stdcall GetVarPreV11C(const char* name)
   {
     AVSValue val = GetVar(name);
-    ValueTo32bit(val, true);
+    ValueToCompat32bitNoLargeArrays(val, true);
     return val;
   }
 
   AVSValue __stdcall GetVarDefPreV11C(const char* name, const AVSValue& def)
   {
     AVSValue val = GetVarDef(name, def);
-    ValueTo32bit(val, true);
+    ValueToCompat32bitNoLargeArrays(val, true);
     return val;
   }
 
@@ -1553,7 +1533,7 @@ public:
   {
     if (!GetVarTry(name, val))
       return false;
-    ValueTo32bit(*val, true);
+    ValueToCompat32bitNoLargeArrays(*val, true);
     return true;
   }
 
@@ -1956,11 +1936,9 @@ public:
     if (!success)
       throw NotFound();
 
-    // 2.5 plugins don't know about long and double types.
-    if (result.GetType() == AvsValueType::VALUE_TYPE_LONG) // real 64 bit integer
-      result = result.AsInt();
-    else if (result.GetType() == AvsValueType::VALUE_TYPE_DOUBLE) // real 64 bit double
-      result = result.AsFloatf();
+    // 2.5 plugins don't know about long and double types (top level, as GetVar25), nor arrays
+    // of more than 32767 elements (an error)
+    ValueToCompat32bitNoLargeArrays(result, false);
 
     return result;
   }
@@ -1987,8 +1965,8 @@ public:
     // Only C callers get here (pre-V11 C plugin, or C host requesting a version below 11):
     // they reach the elements without an API call, the old avisynth_c.h inline avs_array_elt
     // reads v.d.array[index] directly.
-    // Converted in place, result is our own deep copied value (see ValueTo32bit).
-    ValueTo32bit(result, true);
+    // Converted in place, result is our own deep copied value (see ValueToCompat32bitNoLargeArrays).
+    ValueToCompat32bitNoLargeArrays(result, true);
     return result;
   }
 
@@ -2045,9 +2023,9 @@ public:
   // King of all Invoke versions: no-throw Invoke + implicit last + funtion name + function definition
   bool __stdcall Invoke_(AVSValue *result, const AVSValue& implicit_last,
     const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
-    int script_utf8)
+    int script_utf8, bool* args_moved)
   {
-    return core->Invoke_(result, implicit_last, name, f, args, arg_names, this, IsRuntime(), script_utf8);
+    return core->Invoke_(result, implicit_last, name, f, args, arg_names, this, IsRuntime(), script_utf8, args_moved);
   }
 
   bool __stdcall MakeWritable(PVideoFrame* pvf)
@@ -2496,6 +2474,12 @@ public:
   {
     if (DISPATCH(closing)) return -1;
     return DISPATCH(var_table).Access(name, scope, [fn, ctx](AVSValue& v) { return fn(v, ctx); });
+  }
+
+  bool __stdcall SetVarMove(const char* name, AVSValue& val, bool global)
+  {
+    if (DISPATCH(closing)) return true; // as SetVar
+    return DISPATCH(var_table).SetMove(name, val, global);
   }
 
   bool __stdcall IsBuiltinOverridden(const char* name)
@@ -4210,8 +4194,10 @@ VideoFrame* ScriptEnvironment::GetNewFrame(size_t vfb_size, size_t margin, Devic
      *   No unused instance was found, try to allocate a new one
    * -----------------------------------------------------------
    */
-   // We reserve 15% for unaccounted stuff
-  if (device->memory_used + vfb_size < device->memory_max * 0.85f) {
+  // Before 3.7.7 a 15% reserve (allocation stopped at 85% of SetMemoryMax) while cache growth was
+  // allowed up to the limit: a cycle in between grew and was cut back on every round. One mark now,
+  // the same as the cache growth budget (AvsCache::PressureMark).
+  if (device->memory_used + vfb_size < device->memory_max * AvsCache::PressureMark()) {
     frame = AllocateFrame(vfb_size, margin, device);
   }
   if (frame != NULL)
@@ -4236,7 +4222,7 @@ VideoFrame* ScriptEnvironment::GetNewFrame(size_t vfb_size, size_t margin, Devic
   * Couldn't allocate, shrink cache and get more unused frames
   * -----------------------------------------------------------
   */
-  const int shrinkcount = ShrinkCache(device);
+  const int shrinkcount = ShrinkCache(device, vfb_size);
 
   /* -----------------------------------------------------------
   *   Try to return an unused frame again: a buffer just released
@@ -4348,34 +4334,43 @@ VideoFrame* ScriptEnvironment::GetNewFrame(size_t vfb_size, size_t margin, Devic
   return NULL;
 }
 
-// Takes one slot from each cache on 'device' that holds frames (least recently used caches first
-// in the registry order). Released frames go back to the frame registry; returns the number of
-// caches shrunk. FreeUnusedFrameBuffers frees the unused buffers afterwards.
-int ScriptEnvironment::ShrinkCache(Device *device)
+// Takes one slot from caches on 'device', least recently used caches first (registry order), until
+// the released frames cover 'request' (bytes). A cache keeps the slots that served hits lately
+// (AvsCache::GetPressureFloor): below its working set every frame would be computed again, so when
+// all caches are at their floor nothing is taken and memory goes over SetMemoryMax (a soft limit:
+// the frames in flight of a temporal filter chain may need more). Taking one slot from every cache
+// for every allocation (before 3.7.7) shed dozens of frames per request and made the caches
+// thrash. Released frames go back to the frame registry; returns the number of caches shrunk.
+// FreeUnusedFrameBuffers frees the unused buffers afterwards.
+int ScriptEnvironment::ShrinkCache(Device *device, size_t request)
 {
   /* -----------------------------------------------------------
   *   Shrink cache to keep memory limit
   * -----------------------------------------------------------
   */
   int shrinkcount = 0;
+  size_t released = 0;
 
-  for (auto &cit: CacheRegistry)
+  for (AvsCache* cache : CacheRegistry)
   {
     // Oh darn. We'd need more memory than we are allowed to use.
     // Let's reduce the amount of caching.
 
     // We try to shrink least recently used caches first.
 
-    AvsCache* cache = cit;
     if (cache->GetDevice() != device) {
       continue;
     }
     int cache_size = cache->SetCacheHints(CACHE_GET_SIZE, 0);
-    if (cache_size != 0)
+    // slots that served hits lately stay: below the working set every frame would be computed again
+    if (cache_size > cache->GetPressureFloor())
     {
       _RPT2(0, "ScriptEnvironment::EnsureMemoryLimit shrink cache. cache=%p new size=%d\n", (void*)cache, cache_size - 1);
       cache->SetCacheHints(CACHE_SET_MAX_CAPACITY, cache_size - 1);
       shrinkcount++;
+      released += cache->GetFrameBytes();
+      if (released >= request)
+        break;
     } // if
   } // for cit
 
@@ -4596,129 +4591,44 @@ PVideoFrame ScriptEnvironment::NewVideoFrame(const VideoInfo& vi, const PDevice&
 }
 
 // Variant #3. without frame property source
-PVideoFrame ScriptEnvironment::NewVideoFrameOnDevice(const VideoInfo& vi, int align, Device* device) {
-  // todo: high bit-depth: we have too many types now. Do we need really check?
-  // Check requested pixel_type:
-  switch (vi.pixel_type) {
-    case VideoInfo::CS_BGR24:
-    case VideoInfo::CS_BGR32:
-    case VideoInfo::CS_YUY2:
-    case VideoInfo::CS_Y8:
-    case VideoInfo::CS_YV12:
-    case VideoInfo::CS_YV16:
-    case VideoInfo::CS_YV24:
-    case VideoInfo::CS_YV411:
-    case VideoInfo::CS_I420:
-    // AVS16 do not reject when a filter requests it
-        // planar YUV 10-32 bit
-    case VideoInfo::CS_YUV420P10:
-    case VideoInfo::CS_YUV422P10:
-    case VideoInfo::CS_YUV444P10:
-    case VideoInfo::CS_Y10:
-    case VideoInfo::CS_YUV420P12:
-    case VideoInfo::CS_YUV422P12:
-    case VideoInfo::CS_YUV444P12:
-    case VideoInfo::CS_Y12:
-    case VideoInfo::CS_YUV420P14:
-    case VideoInfo::CS_YUV422P14:
-    case VideoInfo::CS_YUV444P14:
-    case VideoInfo::CS_Y14:
-    case VideoInfo::CS_YUV420P16:
-    case VideoInfo::CS_YUV422P16:
-    case VideoInfo::CS_YUV444P16:
-    case VideoInfo::CS_Y16:
-    case VideoInfo::CS_YUV420PS:
-    case VideoInfo::CS_YUV422PS:
-    case VideoInfo::CS_YUV444PS:
-    case VideoInfo::CS_YS:
-        // 16 bit/sample packed RGB
-    case VideoInfo::CS_BGR48:
-    case VideoInfo::CS_BGR64:
-        // planar RGB
-    case VideoInfo::CS_RGBP:
-    case VideoInfo::CS_RGBP10:
-    case VideoInfo::CS_RGBP12:
-    case VideoInfo::CS_RGBP14:
-    case VideoInfo::CS_RGBP16:
-    case VideoInfo::CS_RGBPS:
-        // planar RGBA
-    case VideoInfo::CS_RGBAP:
-    case VideoInfo::CS_RGBAP10:
-    case VideoInfo::CS_RGBAP12:
-    case VideoInfo::CS_RGBAP14:
-    case VideoInfo::CS_RGBAP16:
-    case VideoInfo::CS_RGBAPS:
-        // planar YUVA 8-32 bit
-    case VideoInfo::CS_YUVA420:
-    case VideoInfo::CS_YUVA422:
-    case VideoInfo::CS_YUVA444:
-    case VideoInfo::CS_YUVA420P10:
-    case VideoInfo::CS_YUVA422P10:
-    case VideoInfo::CS_YUVA444P10:
-    case VideoInfo::CS_YUVA420P12:
-    case VideoInfo::CS_YUVA422P12:
-    case VideoInfo::CS_YUVA444P12:
-    case VideoInfo::CS_YUVA420P14:
-    case VideoInfo::CS_YUVA422P14:
-    case VideoInfo::CS_YUVA444P14:
-    case VideoInfo::CS_YUVA420P16:
-    case VideoInfo::CS_YUVA422P16:
-    case VideoInfo::CS_YUVA444P16:
-    case VideoInfo::CS_YUVA420PS:
-    case VideoInfo::CS_YUVA422PS:
-    case VideoInfo::CS_YUVA444PS:
-        // planar 4:4:0
-    case VideoInfo::CS_YUV440:
-    case VideoInfo::CS_YUV440P10:
-    case VideoInfo::CS_YUV440P12:
-    case VideoInfo::CS_YUV440P14:
-    case VideoInfo::CS_YUV440P16:
-    case VideoInfo::CS_YUV440PS:
-        // planar 4:4:0:A
-    case VideoInfo::CS_YUVA440:
-    case VideoInfo::CS_YUVA440P10:
-    case VideoInfo::CS_YUVA440P12:
-    case VideoInfo::CS_YUVA440P14:
-    case VideoInfo::CS_YUVA440P16:
-    case VideoInfo::CS_YUVA440PS:
-        // planar 4:1:1
-    case VideoInfo::CS_YUV411P10:
-    case VideoInfo::CS_YUV411P12:
-    case VideoInfo::CS_YUV411P14:
-    case VideoInfo::CS_YUV411P16:
-    case VideoInfo::CS_YUV411PS:
-        // planar 4:1:1:A
-    case VideoInfo::CS_YUVA411:
-    case VideoInfo::CS_YUVA411P10:
-    case VideoInfo::CS_YUVA411P12:
-    case VideoInfo::CS_YUVA411P14:
-    case VideoInfo::CS_YUVA411P16:
-    case VideoInfo::CS_YUVA411PS:
-        // planar 4:1:0
-    case VideoInfo::CS_YUV410:
-    case VideoInfo::CS_YUV410P10:
-    case VideoInfo::CS_YUV410P12:
-    case VideoInfo::CS_YUV410P14:
-    case VideoInfo::CS_YUV410P16:
-    case VideoInfo::CS_YUV410PS:
-        // planar 4:1:0:A
-    case VideoInfo::CS_YUVA410:
-    case VideoInfo::CS_YUVA410P10:
-    case VideoInfo::CS_YUVA410P12:
-    case VideoInfo::CS_YUVA410P14:
-    case VideoInfo::CS_YUVA410P16:
-    case VideoInfo::CS_YUVA410PS:
-        // Y+α 4:0:0:A
-    case VideoInfo::CS_YA8:
-    case VideoInfo::CS_YA10:
-    case VideoInfo::CS_YA12:
-    case VideoInfo::CS_YA14:
-    case VideoInfo::CS_YA16:
-    case VideoInfo::CS_YAS:
-        break;
-    default:
-      ThrowError("Filter Error: Filter attempted to create VideoFrame with invalid pixel_type.");
+// The pixel_type values a frame can be created for: every format the core implements, by the bit map in
+// avisynth.h (pixel_type mapping), so a new sample type or subsampling needs no list of constants here.
+static bool IsCreatablePixelType(int pixel_type)
+{
+  const unsigned pt = (unsigned)pixel_type;
+  const unsigned bits = pt & VideoInfo::CS_Sample_Bits_Mask;
+  const unsigned layout = pt & ~(unsigned)VideoInfo::CS_Sample_Bits_Mask;
+  if (bits == (4u << VideoInfo::CS_Shift_Sample_Bits)) // the only unused sample code
+    return false;
+  switch (layout) {
+  // packed: RGB24/32 at 8 bit, RGB48/64 at 16 bit, YUY2 at 8 bit only
+  case (unsigned)VideoInfo::CS_BGR24:
+  case (unsigned)VideoInfo::CS_BGR32:
+    return bits == VideoInfo::CS_Sample_Bits_8 || bits == VideoInfo::CS_Sample_Bits_16;
+  case (unsigned)VideoInfo::CS_YUY2:
+  case (unsigned)VideoInfo::CS_I420: // the only U plane first format
+    return bits == VideoInfo::CS_Sample_Bits_8;
+  // planar Y, Y+alpha, RGB, RGBA: any sample type
+  case (unsigned)VideoInfo::CS_GENERIC_Y:
+  case (unsigned)VideoInfo::CS_GENERIC_YA:
+  case (unsigned)VideoInfo::CS_GENERIC_RGBP:
+  case (unsigned)VideoInfo::CS_GENERIC_RGBAP:
+  // planar YUV and YUVA, V plane first, any sample type, the implemented subsamplings
+  case (unsigned)VideoInfo::CS_GENERIC_YUV444: case (unsigned)VideoInfo::CS_GENERIC_YUVA444:
+  case (unsigned)VideoInfo::CS_GENERIC_YUV422: case (unsigned)VideoInfo::CS_GENERIC_YUVA422:
+  case (unsigned)VideoInfo::CS_GENERIC_YUV420: case (unsigned)VideoInfo::CS_GENERIC_YUVA420:
+  case (unsigned)VideoInfo::CS_GENERIC_YUV440: case (unsigned)VideoInfo::CS_GENERIC_YUVA440:
+  case (unsigned)VideoInfo::CS_GENERIC_YUV411: case (unsigned)VideoInfo::CS_GENERIC_YUVA411:
+  case (unsigned)VideoInfo::CS_GENERIC_YUV410: case (unsigned)VideoInfo::CS_GENERIC_YUVA410:
+    return true;
+  default:
+    return false;
   }
+}
+
+PVideoFrame ScriptEnvironment::NewVideoFrameOnDevice(const VideoInfo& vi, int align, Device* device) {
+  if (!IsCreatablePixelType(vi.pixel_type))
+    ThrowError("Filter Error: Filter attempted to create VideoFrame with invalid pixel_type.");
 
   PVideoFrame retval;
 
@@ -4969,8 +4879,9 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
   case MC_RegisterCache:
   {
     AvsCache* cache = reinterpret_cast<AvsCache*>(data);
-    if (FrontCache != NULL)
-      CacheRegistry.push_back(FrontCache);
+    // The last registered cache is in the registry too: kept outside, it was never shrunk under
+    // memory pressure, and in a GUI that is the display cache (largest frames, end of the chain).
+    CacheRegistry.push_back(cache);
     FrontCache = cache;
     break;
   }
@@ -4980,8 +4891,7 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
     AvsCache* cache = reinterpret_cast<AvsCache*>(data);
     if (FrontCache == cache)
       FrontCache = NULL;
-    else
-      CacheRegistry.remove(cache);
+    CacheRegistry.remove(cache);
     break;
   }
   // Called by Cache instances when they want to expand their limit
@@ -4990,10 +4900,7 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
     AvsCache* cache = reinterpret_cast<AvsCache*>(data);
 
     // Nod
-    if (cache != FrontCache)
-    {
-      CacheRegistry.move_to_back(cache);
-    }
+    CacheRegistry.move_to_back(cache);
 
     // Given that we are within our memory limits,
     // try to expand the limit of those caches that
@@ -5006,10 +4913,10 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
       return 0;
 
     Device* device = cache->GetDevice();
-    if ((device->memory_used > device->memory_max) || (device->memory_max - device->memory_used < device->memory_max*0.1f))
+    if (device->memory_used > device->memory_max * AvsCache::PressureMark())
     {
-      // If we don't have enough free reserves, take away a cache slot from
-      // a cache instance that hasn't been used since long.
+      // Over the limit: take away a cache slot from a cache instance that
+      // hasn't been used since long (the same mark as GetNewFrame's).
 
       for (AvsCache* old_cache : CacheRegistry)
       {
@@ -5017,7 +4924,7 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
           continue;
         }
         int osize = old_cache->SetCacheHints(CACHE_GET_SIZE, 0);
-        if (osize != 0)
+        if (osize > old_cache->GetPressureFloor())
         {
           old_cache->SetCacheHints(CACHE_SET_MAX_CAPACITY, osize - 1);
           break;
@@ -5035,10 +4942,6 @@ void* ScriptEnvironment::ManageCache(int key, void* data) {
   case MC_NodCache:
   {
     AvsCache* cache = reinterpret_cast<AvsCache*>(data);
-    if (cache == FrontCache) {
-      return 0;
-    }
-
     CacheRegistry.move_to_back(cache);
     break;
   } // case
@@ -5135,6 +5038,36 @@ static size_t Flatten(const AVSValue& src, AVSValue* dst, size_t index, int leve
     ++index;
   }
   return index;
+}
+
+// Flatten (top level) for an owned argument array: the unnamed arguments are moved, not copied.
+static void FlattenMove(AVSValue& src, AVSValue* dst, const char* const* arg_names) {
+  if (src.IsArray()) {
+    AVSValue* elements = src.ArrayDataMutable();
+    size_t index = 0;
+    for (int i = 0; i < src.ArraySize(); ++i)
+      if (!arg_names || arg_names[i] == 0)
+        dst[index++] = std::move(elements[i]);
+  }
+  else
+    dst[0] = std::move(src);
+}
+
+// FlattenMove undone: the values go back to src, moved (or copied: then dst keeps them as well)
+static void FlattenGiveBack(AVSValue& src, AVSValue* dst, const char* const* arg_names, bool copy) {
+  if (src.IsArray()) {
+    AVSValue* elements = src.ArrayDataMutable();
+    size_t index = 0;
+    for (int i = 0; i < src.ArraySize(); ++i)
+      if (!arg_names || arg_names[i] == 0) {
+        if (copy) elements[i] = dst[index++];
+        else elements[i] = std::move(dst[index++]);
+      }
+  }
+  else if (copy)
+    src = dst[0];
+  else
+    src = std::move(dst[0]);
 }
 
 const Function* ScriptEnvironment::Lookup(const char* search_name, const AVSValue* args, size_t num_args,
@@ -5296,8 +5229,10 @@ static int FindUtf8BoolParam(const char* param_types)
 
 bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   const char* name, const Function *f, const AVSValue& args, const char* const* arg_names,
-  InternalEnvironment* env_thread, bool is_runtime, int script_utf8)
+  InternalEnvironment* env_thread, bool is_runtime, int script_utf8, bool* args_moved)
 {
+  if (args_moved)
+    *args_moved = false;
 
   const int args_names_count = (arg_names && args.IsArray()) ? args.ArraySize() : 0;
 
@@ -5319,7 +5254,16 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   // flatten unnamed args
   std::vector<AVSValue> args2(args2_count + 1, AVSValue());
   args2[0] = implicit_last;
-  Flatten(args, args2.data() + 1, 0, 0, arg_names);
+  // args_moved: the caller's own array (see InternalEnvironment::Invoke_), moved; given back below if needed
+  AVSValue* owned_args = args_moved ? const_cast<AVSValue*>(&args) : nullptr;
+  if (owned_args)
+    FlattenMove(*owned_args, args2.data() + 1, arg_names);
+  else
+    Flatten(args, args2.data() + 1, 0, 0, arg_names);
+  auto give_back = [&](bool copy) {
+    if (owned_args)
+      FlattenGiveBack(*owned_args, args2.data() + 1, arg_names, copy);
+  };
 
 #ifdef LISTARGUMENTS
   // debug list of Invoke arguments before-after flattening
@@ -5336,8 +5280,10 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
     // check arguments
     if (!this->CheckArguments(f, args2.data() + 1, args2_count, strict, args_names_count, arg_names)) {
       if (!implicit_last.Defined() ||
-        !this->CheckArguments(f, args2.data(), args2_count + 1, strict, args_names_count, arg_names))
+        !this->CheckArguments(f, args2.data(), args2_count + 1, strict, args_names_count, arg_names)) {
+        give_back(false);
         return false;
+      }
       argbase = 0;
       args2_count += 1;
     }
@@ -5352,12 +5298,16 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
     f = this->Lookup(name, args2.data() + 1, args2_count, strict, args_names_count, arg_names, env_thread);
     if (!f)
     {
-      if (!implicit_last.Defined())
+      if (!implicit_last.Defined()) {
+        give_back(false);
         return false;
+      }
       // search function definitions with implicite "last" given
       f = this->Lookup(name, args2.data(), args2_count + 1, strict, args_names_count, arg_names, env_thread);
-      if (!f)
+      if (!f) {
+        give_back(false);
         return false;
+      }
       argbase = 0;
       args2_count += 1;
     }
@@ -5371,6 +5321,16 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   // (see comment Issue20200818 later).
   // Expression evaluator would catch NotFound and reissue _Invoke with a forced implicit_last in args.
 
+  // Owned arguments: the caller retries with "last" on a NotFound from the call (see CallEvaluated).
+  // A script function never lets one out (every call in its body turns it into an error): its
+  // arguments are used up. Otherwise, when a retry can come, they are copied back (as Flatten did).
+  if (owned_args) {
+    if (!AVSFunction::IsScriptFunction(f) && implicit_last.IsClip())
+      give_back(true);
+    else
+      *args_moved = true;
+  }
+
   // Step #3: Unnamed arguments
 
   // combine unnamed args into arrays
@@ -5379,6 +5339,10 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
 
   std::vector<AVSValue> args3;
   std::vector<bool> args3_really_filled;
+
+  // From here on args2 is read only for its clips (MT chain detection below), the other values are
+  // moved into args3, not copied. Clips are copied (a reference count).
+  auto take = [](AVSValue& v) -> AVSValue { return v.IsClip() ? AVSValue(v) : AVSValue(std::move(v)); };
 
   bool last_was_named = false;
   while (*p) {
@@ -5429,7 +5393,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
 
         if(p[1] == '+' && args2[argbase + src_index].ArraySize() == 0) // one or more
           ThrowError("An array with zero element size was given to function %s which expects a 'one-or-more' style array argument", name);
-        args3.push_back(args2[argbase + src_index]); // can't delete args2 early because of this
+        args3.push_back(take(args2[argbase + src_index]));
         args3_really_filled.push_back(true); // valid array content
         src_index++;
       }
@@ -5526,9 +5490,14 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
               // Fixme cosmetics: Maybe this one even cannot be reached, because an unnamed compulsory parameter cannot be 'zero or more' array
             }
           }
-          else
-            // create a proper array from the list of elements
-            args3.push_back(AVSValue(args2.data() + argbase + start, (int)size)); // can't delete args2 early because of this
+          else {
+            // create a proper array from the list of elements (moved; clips copied back to args2, see take)
+            AVSValue* list = args2.data() + argbase + start;
+            args3.push_back(AVSValue::ArrayFromMoved(list, (int)size));
+            for (size_t i = 0; i < size; i++)
+              if (args3.back()[(int)i].IsClip())
+                list[i] = args3.back()[(int)i];
+          }
 
           if (last_was_named && size > 0)
             args3_really_filled.push_back(true); // valid array content
@@ -5554,7 +5523,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
         else 
 #endif
         {
-          args3.push_back(args2[argbase + src_index]);
+          args3.push_back(take(args2[argbase + src_index]));
         }
         args3_really_filled.push_back(true);
       }
@@ -5644,7 +5613,6 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
     }
   }
 
-  std::vector<AVSValue>(args3).shrink_to_fit();
 
   // Step #5: a call written in a UTF-8 script (one that starts with a BOM): an optional [utf8]b
   // parameter that the script did not pass gets true. Core and plugin functions read their
@@ -5666,8 +5634,8 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
   // end of parameter matching and parsing
 
   if(is_runtime) {
-    // Invoked by a thread or GetFrame
-    AVSValue funcArgs(args3.data(), (int)args3.size());
+    // Invoked by a thread or GetFrame. args3 is not used after this: moved, not copied
+    AVSValue funcArgs = AVSValue::ArrayFromMoved(args3.data(), (int)args3.size());
 
     // 2.5 and pre-V11 C plugins get long and double converted, like in FilterConstructor
     if (f->isPluginAvs25 || f->isPluginPreV11C)
@@ -5677,8 +5645,13 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
       *result = f->apply(funcArgs, f->user_data, (IScriptEnvironment*)((IScriptEnvironment_Avs25*)env_thread));
     else if (f->isPluginPreV11C)
       *result = f->apply(funcArgs, f->user_data, (IScriptEnvironment*)((IScriptEnvironment_AvsPreV11C*)env_thread));
-    else
-      *result = f->apply(funcArgs, f->user_data, env_thread);
+    else {
+      // built-in functions: 16 bit float clips through 32 bit float when the function has no 16 bit float code
+      *result = ApplyWithFloat16Wrap(f, std::move(funcArgs), env_thread,
+        [](const Function* fn, AVSValue&& a, void* ctx) -> AVSValue {
+          return fn->apply(std::move(a), fn->user_data, static_cast<InternalEnvironment*>(ctx));
+        }, env_thread);
+    }
     return true;
   }
 
@@ -5876,7 +5849,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
       LogMsgOnce(ticket, LOGLEVEL_WARNING, "An MT-mode is set for %s() but it is a script function. You can only set the MT-mode for binary filters, for scripted functions it will be ignored.", f->name);
     }
 
-    *result = funcCtor->InstantiateFilter();
+    *result = funcCtor->InstantiateFilter(true); // called once: the arguments are moved, not copied
 #ifdef _DEBUG
     _RPT1(0, "ScriptEnvironment::Invoke done funcCtor->InstantiateFilter %s\r\n", name);
 #endif
@@ -5953,7 +5926,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
         // Add our own MT-mode's information to the parent.
         invoke_stack.top()->Accumulate(mtmode);
 
-        *result = fret;
+        *result = std::move(fret);
       }
       else
       {
@@ -6053,7 +6026,7 @@ bool ScriptEnvironment::Invoke_(AVSValue *result, const AVSValue& implicit_last,
     } // if (fret.IsClip())
     else
     {
-      *result = fret;
+      *result = std::move(fret);
     }
 
     // static device check
