@@ -75,6 +75,15 @@
 #define VS_TARGET_OS_WINDOWS
 #endif
 #include "exprfilter.h"
+#include "../../core/float16.h"
+
+// 16 bit float pixel for the C interpreter's load templates: converts to float
+struct HalfPixel {
+  uint16_t bits;
+  operator float() const { return half_to_float(bits); }
+};
+static_assert(sizeof(HalfPixel) == 2, "HalfPixel must be 2 bytes");
+
 #ifdef EXPR_JIT_A64
 #include "aarch64/expr_jit_neon.h"
 #endif
@@ -218,6 +227,7 @@ enum {
     float_cosC2, float_cosC4, float_cosC6, float_cosC8,
     float_atan2f_rmul, float_atan2f_radd, float_atan2f_tmul, float_atan2f_tadd, float_atan2f_halfpi, float_atan2f_pi,
     float_tan_2_over_pi, float_tan_c0, float_tan_c1, float_tan_c2, float_tan_c3, float_tan_c4, float_tan_c5,
+    elfloat_2p24, elfloat_2p23, elfloat_inf, elfloat_100, elint23, // fmod
     spatialX3, spatialX4 // AVX2 lanes 2 and 3 (logexpconst_avx only)
 };
 
@@ -226,7 +236,7 @@ enum {
 #define XCONST(x) { x, x, x, x }
 
 
-static constexpr ExprUnion logexpconst alignas(16)[66][4] = {
+static constexpr ExprUnion logexpconst alignas(16)[71][4] = {
     XCONST(0x7FFFFFFF), // absmask
     XCONST(0x7F), // c7F
     XCONST(0x00800000), // min_norm_pos
@@ -298,6 +308,11 @@ static constexpr ExprUnion logexpconst alignas(16)[66][4] = {
     XCONST(0x3cc8225c), // float_tan_c3 2.443044633e-02f
     XCONST(0x3b4c6f37), // float_tan_c4 3.119421890e-03f
     XCONST(0x3c19c679), // float_tan_c5 9.385698475e-03f
+    XCONST(16777216.0f), // elfloat_2p24 (fmod: the float step is exact below this quotient)
+    XCONST(8388608.0f), // elfloat_2p23
+    XCONST(0x7F800000), // elfloat_inf
+    XCONST(100.0f), // elfloat_100
+    XCONST(23), // elint23
 };
 
 
@@ -309,7 +324,7 @@ static constexpr ExprUnion logexpconst alignas(16)[66][4] = {
 #undef XCONST
 #define XCONST(x) { x, x, x, x, x, x, x, x }
 
-static constexpr ExprUnion logexpconst_avx alignas(32)[68][8] = {
+static constexpr ExprUnion logexpconst_avx alignas(32)[73][8] = {
   XCONST(0x7FFFFFFF), // absmask
   XCONST(0x7F), // c7F
   XCONST(0x00800000), // min_norm_pos
@@ -378,6 +393,11 @@ static constexpr ExprUnion logexpconst_avx alignas(32)[68][8] = {
   XCONST(0x3cc8225c), // float_tan_c3 2.443044633e-02f
   XCONST(0x3b4c6f37), // float_tan_c4 3.119421890e-03f
   XCONST(0x3c19c679), // float_tan_c5 9.385698475e-03f
+  XCONST(16777216.0f), // elfloat_2p24 (fmod: the float step is exact below this quotient)
+  XCONST(8388608.0f), // elfloat_2p23
+  XCONST(0x7F800000), // elfloat_inf
+  XCONST(100.0f), // elfloat_100
+  XCONST(23), // elint23
   { 16.0f, 17.0f, 18.0f, 19.0f, 20.0f, 21.0f, 22.0f, 23.0f }, // spatialX3
   { 24.0f, 25.0f, 26.0f, 27.0f, 28.0f, 29.0f, 30.0f, 31.0f }, // spatialX4
 };
@@ -385,11 +405,14 @@ static constexpr ExprUnion logexpconst_avx alignas(32)[68][8] = {
 
 #define CPTR_AVX(x) (ymmword_ptr[constptr + (x) * 32])
 
+static_assert(sizeof(logexpconst) / sizeof(logexpconst[0]) == spatialX3, "logexpconst: one row per constant up to spatialX3");
+static_assert(sizeof(logexpconst_avx) / sizeof(logexpconst_avx[0]) == spatialX4 + 1, "logexpconst_avx: one row per constant");
+
 // AVX-512 (zmm): the AVX2 table with 16 elements per row (64 bytes); the spatial X rows are x+0..15, x+16..31,
 // x+32..47, x+48..63 for the zmm lanes.
-alignas(64) static ExprUnion logexpconst_avx512[68][16];
+alignas(64) static ExprUnion logexpconst_avx512[73][16];
 static const bool logexpconst_avx512_ready = [] {
-  for (int r = 0; r < 68; r++)
+  for (int r = 0; r < 73; r++)
     for (int j = 0; j < 16; j++)
       logexpconst_avx512[r][j] = logexpconst_avx[r][j % 8];
   const int spatial_rows[4] = { spatialX, spatialX2, spatialX3, spatialX4 };
@@ -878,64 +901,6 @@ VEX2(xorps, y, t1, sign); \
 // sin/cos, AVX2 version of SINCOS_PS
 // y dst x src
 
-// x % d, same result as C fmodf when |x/d| < 2^24:
-// q = trunc(|x|/|d|) can be one too big (division rounding), never too small.
-// r = |x| - q*|d| is exactly representable; computed exactly (SSE2: in double, AVX2: by FMA)
-// r < 0 (q was one too big): r += |d|. Result gets the sign of x (also -0); d == 0: NaN.
-// SSE2 intrinsic equivalent of FMOD_PS:
-//   __m128 fmod_ps(__m128 x, __m128 d) {
-//     const __m128 absmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
-//     __m128 ax = _mm_and_ps(x, absmask);
-//     __m128 ad = _mm_and_ps(d, absmask);
-//     __m128 q = _mm_cvtepi32_ps(_mm_cvttps_epi32(_mm_div_ps(ax, ad)));
-//     __m128d lo = _mm_sub_pd(_mm_cvtps_pd(ax), _mm_mul_pd(_mm_cvtps_pd(q), _mm_cvtps_pd(ad)));
-//     __m128d hi = _mm_sub_pd(_mm_cvtps_pd(_mm_movehl_ps(ax, ax)),
-//                             _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(q, q)), _mm_cvtps_pd(_mm_movehl_ps(ad, ad))));
-//     __m128 r = _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
-//     r = _mm_add_ps(r, _mm_and_ps(_mm_cmplt_ps(r, _mm_setzero_ps()), ad));
-//     r = _mm_or_ps(r, _mm_andnot_ps(absmask, x));
-//     return _mm_or_ps(r, _mm_cmpeq_ps(ad, _mm_setzero_ps()));
-//   }
-#define FMOD_PS(x, d) { \
-XmmReg aX, aD, aQ, aR, aT0, aT1, aT2; \
-movaps(aX, x); \
-andps(aX, CPTR(elabsmask)); /* |x| */ \
-movaps(aD, d); \
-andps(aD, CPTR(elabsmask)); /* |d| */ \
-movaps(aQ, aX); \
-divps(aQ, aD); \
-cvttps2dq(aQ, aQ); \
-cvtdq2ps(aQ, aQ); /* q = trunc(|x|/|d|) */ \
-/* r = |x| - q*|d| in double: 24x24 bit product is exact, the difference is representable */ \
-cvtps2pd(aT0, aQ); \
-cvtps2pd(aT1, aD); \
-mulpd(aT0, aT1); \
-cvtps2pd(aT1, aX); \
-subpd(aT1, aT0); \
-cvtpd2ps(aR, aT1); /* elements 0,1 */ \
-movhlps(aQ, aQ); \
-movaps(aT2, aD); \
-movhlps(aT2, aT2); \
-movhlps(aX, aX); \
-cvtps2pd(aT0, aQ); \
-cvtps2pd(aT1, aT2); \
-mulpd(aT0, aT1); \
-cvtps2pd(aT1, aX); \
-subpd(aT1, aT0); \
-cvtpd2ps(aT1, aT1); \
-movlhps(aR, aT1); /* elements 2,3 */ \
-xorps(aT0, aT0); \
-movaps(aT1, aR); \
-cmpltps(aT1, aT0); \
-andps(aT1, aD); \
-addps(aR, aT1); /* r < 0: r += |d| */ \
-cmpeqps(aD, aT0); /* d == 0 */ \
-andps(x, CPTR(elsignmask)); \
-orps(x, aR); /* sign of x */ \
-orps(x, aD); /* d == 0: NaN */ \
-}
-
-
 // processingLoop modes (template parameter):
 // LoopMain: a group of full registers inside the row.
 // LoopTail: the last group of the row, right-aligned up to a multiple of 4 pixels (see emitRowRest): it overlaps the
@@ -1027,6 +992,8 @@ static AVS_FORCEINLINE void emitLoad4AsFloat(J& j, JitXmmReg& r, JitReg& base, i
       j.vpmovzxwd(r, j.qword_ptr[base + offset]);
       j.vcvtdq2ps(r, r);
     }
+    else if (op == opLoadRelSrcF16) // 16 bit float, F16C
+      j.vcvtph2ps(r, j.qword_ptr[base + offset]);
     else // opLoadRelSrcF32
       j.vmovdqu(r, j.xmmword_ptr[base + offset]);
   }
@@ -1043,6 +1010,8 @@ static AVS_FORCEINLINE void emitLoad4AsFloat(J& j, JitXmmReg& r, JitReg& base, i
       j.punpcklwd(r, *zero);
       j.cvtdq2ps(r, r);
     }
+    else if (op == opLoadRelSrcF16) // 16 bit float: F16C (VEX.128), the SSE code is used for half only with F16C
+      j.vcvtph2ps(r, j.qword_ptr[base + offset]);
     else // opLoadRelSrcF32
       j.movdqu(r, j.xmmword_ptr[base + offset]);
   }
@@ -1291,7 +1260,7 @@ static void emitRelLoad4(J& j, JitXmmReg& r, JitReg& a, JitReg& regptrs, const J
   const ExprLoadConv* conv, // borderConstant: scale_inputs conversion of the loaded pixels, done before the filler is blended in
   JitReg* sse_helper_constptr) // SSE2 (VEX=false) only: constant table for emitPshufdWithFiller, nullptr for VEX
 {
-  const int shift = op == opLoadRelSrc8 ? 0 : op == opLoadRelSrc16 ? 1 : 2; // log2(bytes per pixel)
+  const int shift = op == opLoadRelSrc8 ? 0 : (op == opLoadRelSrc16 || op == opLoadRelSrcF16) ? 1 : 2; // log2(bytes per pixel)
   if (dxh == 0) {
     // valid elements need no border handling
     emitLoad4AsFloat<VEX>(j, r, a, 0, op, zero, conv);
@@ -1510,6 +1479,157 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
   ExprEval(std::vector<ExprOp> &ops, int numInputs, int cpuFlags, int planewidth, int planeheight, bool singleMode) : ops(ops), numInputs(numInputs), cpuFlags(cpuFlags),
     planeheight(planeheight), planewidth(planewidth), singleMode(singleMode), labelCount(0) {}
 
+  // dst = mask ? b : a (SSE2: no blendvps); mask is clobbered
+  AVS_FORCEINLINE void select_sse2(XmmReg& dst, XmmReg& mask, const XmmReg& b)
+  {
+    XmmReg t;
+    movaps(t, mask);
+    andps(t, b);
+    andnps(mask, dst);
+    orps(mask, t);
+    movaps(dst, mask);
+  }
+
+  // r = r - q*D in double (24x24 bit product exact, the difference too), exact when r/D < 2^24;
+  // q is trunc(r/D), maybe one too big: r < 0: r += D. q is clobbered.
+  AVS_FORCEINLINE void fmod_rest_sse2(XmmReg& r, XmmReg& q, const XmmReg& D)
+  {
+    XmmReg t0, t1, t2, rh;
+    cvtps2pd(t0, q);
+    cvtps2pd(t1, D);
+    mulpd(t0, t1);
+    cvtps2pd(t1, r);
+    subpd(t1, t0); /* elements 0,1 */
+    movhlps(q, q);
+    movaps(t2, D);
+    movhlps(t2, t2);
+    movaps(rh, r);
+    movhlps(rh, rh);
+    cvtps2pd(t0, q);
+    cvtps2pd(t2, t2);
+    mulpd(t0, t2);
+    cvtps2pd(rh, rh);
+    subpd(rh, t0); /* elements 2,3 */
+    cvtpd2ps(r, t1);
+    cvtpd2ps(rh, rh);
+    movlhps(r, rh);
+    xorps(t0, t0);
+    movaps(t1, r);
+    cmpltps(t1, t0);
+    andps(t1, D);
+    addps(r, t1); /* r < 0: r += D */
+  }
+
+  // x % d, the same as C fmodf (sign of x; NaN for d == 0, x inf or NaN; x for d inf).
+  // q = trunc(|x|/|d|) and r = |x| - q*|d| are exact while |x/d| < 2^24 (q at most one too big, corrected).
+  // Lanes with a larger quotient (rare) are reduced in a loop by D = |d|*2^k, a multiple of |d| with
+  // |r|/D < 2^24: every round is exact and takes 23 bits off the exponent difference, at most 12 rounds.
+  // See fmod_ps_avx.
+  void fmod_ps(XmmReg& x, const XmmReg& d, Reg& constptr)
+  {
+    XmmReg aX, aD, aQ, aR, aT, aT2, zero;
+    Reg32 any;
+    const std::string lbl_end = "fmodEnd" + getLabelCount();
+    const std::string lbl_loop = "fmodLoop" + getLabelCount();
+    xorps(zero, zero);
+    movaps(aX, x);
+    andps(aX, CPTR(elabsmask)); /* |x| */
+    movaps(aD, d);
+    andps(aD, CPTR(elabsmask)); /* |d| */
+    movaps(aQ, aX);
+    divps(aQ, aD);
+    // large quotient, x finite, d > 0 (NaN fails the ordered compares)
+    movaps(aT, CPTR(elfloat_2p24));
+    cmpleps(aT, aQ);
+    movaps(aT2, aX);
+    cmpltps(aT2, CPTR(elfloat_inf));
+    andps(aT, aT2);
+    movaps(aT2, zero);
+    cmpltps(aT2, aD);
+    andps(aT, aT2);
+    cvttps2dq(aQ, aQ);
+    cvtdq2ps(aQ, aQ); /* q = trunc(|x|/|d|); 2^31 and more: wrong, those lanes are in the loop */
+    movaps(aR, aX);
+    fmod_rest_sse2(aR, aQ, aD);
+    movmskps(any, aT);
+    test(any, any);
+    jz(lbl_end);
+    {
+      XmmReg adp, e23, kf, Dk, p;
+      // only finite d > 0 and finite x take part, the others: r = 0 by d = 1 (the result is set below)
+      movaps(aT, aX);
+      cmpltps(aT, CPTR(elfloat_inf));
+      movaps(aT2, zero);
+      cmpltps(aT2, aD);
+      andps(aT, aT2);
+      movaps(aT2, aD);
+      cmpltps(aT2, CPTR(elfloat_inf));
+      andps(aT, aT2);
+      movaps(aR, aX);
+      andps(aR, aT);
+      movaps(adp, CPTR(elfloat_one));
+      select_sse2(adp, aT, aD);
+      // biased exponent of |d| + 23; a denormal |d| * 2^23 is normal and has it in its exponent field
+      movaps(e23, adp);
+      psrld(e23, 23);
+      paddd(e23, CPTR(elint23));
+      movaps(aT2, adp);
+      mulps(aT2, CPTR(elfloat_2p23));
+      psrld(aT2, 23);
+      movaps(aT, adp);
+      cmpltps(aT, CPTR(elmin_norm_pos));
+      select_sse2(e23, aT, aT2);
+      L(lbl_loop);
+      // k = exponent(r) - exponent(d) - 23, at least 0: D = |d| * 2^k (three powers of two, k can be up to 277)
+      movaps(kf, aR);
+      psrld(kf, 23);
+      psubd(kf, e23);
+      cvtdq2ps(kf, kf);
+      movaps(aT, zero);
+      cmpltps(aT, kf); /* another round needed after this one */
+      maxps(kf, zero);
+      movaps(Dk, adp);
+      for (int i = 0; i < 2; i++) {
+        movaps(aT2, kf);
+        minps(aT2, CPTR(elfloat_100));
+        subps(kf, aT2);
+        cvttps2dq(p, aT2);
+        paddd(p, CPTR(elc7F));
+        pslld(p, 23);
+        mulps(Dk, p);
+      }
+      cvttps2dq(p, kf);
+      paddd(p, CPTR(elc7F));
+      pslld(p, 23);
+      mulps(Dk, p);
+      movaps(aQ, aR);
+      divps(aQ, Dk);
+      cvttps2dq(aQ, aQ);
+      cvtdq2ps(aQ, aQ); /* < 2^24 here */
+      fmod_rest_sse2(aR, aQ, Dk);
+      movmskps(any, aT);
+      test(any, any);
+      jnz(lbl_loop);
+    }
+    L(lbl_end);
+    movaps(aQ, x);
+    andps(aQ, CPTR(elsignmask));
+    orps(aQ, aR); /* sign of x */
+    movaps(aT, aD);
+    cmpeqps(aT, CPTR(elfloat_inf));
+    select_sse2(aQ, aT, x); /* d inf: x */
+    movaps(aT, aX);
+    cmpnltps(aT, CPTR(elfloat_inf)); /* x inf or NaN */
+    movaps(aT2, aD);
+    cmpeqps(aT2, zero); /* d == 0 */
+    orps(aT, aT2);
+    movaps(aT2, aD);
+    cmpunordps(aT2, aT2); /* d NaN */
+    orps(aT, aT2);
+    orps(aQ, aT); /* NaN */
+    movaps(x, aQ);
+  }
+
   // zeroes the elements from 'valid' (1..3) on
   AVS_FORCEINLINE void doMask(XmmReg &r, Reg &constptr, int valid)
   {
@@ -1540,6 +1660,10 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
       punpckhwd(r2, zero);
       cvtdq2ps(r1, r1);
       cvtdq2ps(r2, r2);
+    }
+    else if (op == opLoadRelSrcF16) { // 16 bit float, F16C
+      vcvtph2ps(r1, qword_ptr[base + offset]);
+      vcvtph2ps(r2, qword_ptr[base + offset + 8]);
     }
     else { // opLoadRelSrcF32
       movdqu(r1, xmmword_ptr[base + offset]);
@@ -1573,7 +1697,7 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
   // half's stored pixels are a subset of what relLoad4 assumes as stored, so its rules hold.
   AVS_FORCEINLINE void relLoad8(XmmReg& r1, XmmReg& r2, Reg& a, Reg& regptrs, XmmReg& zero, int op, int dx, int bc, XmmReg& filler_r, const ExprLoadConv* conv, Reg& constptr)
   {
-    const int shift = op == opLoadRelSrc8 ? 0 : op == opLoadRelSrc16 ? 1 : 2; // log2(bytes per pixel)
+    const int shift = op == opLoadRelSrc8 ? 0 : (op == opLoadRelSrc16 || op == opLoadRelSrcF16) ? 1 : 2; // log2(bytes per pixel)
     if (dx == 0) {
       load8AsFloat(r1, r2, a, 0, op, zero); // stored pixels need no border handling
       emitConvert4<false>(*this, r1, &r2, conv);
@@ -1654,7 +1778,7 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
         splat(r);
         stack.push_back(r);
       }
-      else if (iter.op == opLoadRelSrc8 || iter.op == opLoadRelSrc16 || iter.op == opLoadRelSrcF32) {
+      else if (iter.op == opLoadRelSrc8 || iter.op == opLoadRelSrc16 || iter.op == opLoadRelSrcF32 || iter.op == opLoadRelSrcF16) {
         // either dx or dy is nonzero
         Reg a;
         mov(a, ptr[regptrs + sizeof(void *) * (iter.e.ival + RWPTR_START_OF_INPUTS)]); // current pixel group of current line
@@ -1731,7 +1855,7 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
           doMask(r[LN - 1], constptr, maskValid);
         stack.push_back(r);
       }
-      else if (iter.op == opLoadSrcF16) { // not supported in avs+
+      else if (iter.op == opLoadSrcF16) { // 16 bit float, F16C (AVX-512F for zmm)
         Lanes<LN> r;
         Reg a;
         mov(a, ptr[regptrs + sizeof(void *) * (iter.e.ival + RWPTR_START_OF_INPUTS)]);
@@ -1786,7 +1910,7 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
       else if (iter.op == opFmod) {
         auto t1 = pop();
         auto &t2 = stack.back();
-        for (int i = 0; i < LN; i++) { FMOD_PS(t2[i], t1[i]) }
+        for (int i = 0; i < LN; i++) fmod_ps(t2[i], t1[i], constptr);
       }
       else if (iter.op == opSqrt) {
         auto &t1 = stack.back();
@@ -1873,7 +1997,7 @@ struct ExprEval : public jitasm::function<void, ExprEval, uint8_t *, const intpt
         mov(a, ptr[regptrs]);
         for (int i = 0; i < LN; i++) movups(xmmword_ptr[a + 16 * i], t1[i]);
       }
-      else if (iter.op == opStoreF16) { // not supported in avs+
+      else if (iter.op == opStoreF16) { // 16 bit float, round to nearest even (imm 0), F16C (AVX-512F for zmm)
         auto t1 = pop();
         Reg a;
         mov(a, ptr[regptrs]);
@@ -2483,29 +2607,109 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
     vxorps(y, t1, sign);
   }
 
+  // sign bits of all elements to r, ZF set when none is set
+  template<class R> void movmsk_test_any(Reg32& r, const R& v) {
+    if constexpr (IsZmm<R>()) { vpmovd2m(KReg(jitasm::K7), v); kmovw(r, KReg(jitasm::K7)); }
+    else vmovmskps(r, v);
+    test(r, r);
+  }
+
+  // r = r - q*D, exact when r/D < 2^24 (single rounding); q is trunc(r/D), maybe one too big: r < 0: r += D
+  template<class R>
+  AVS_FORCEINLINE void fmod_rest_avx(R& r, const R& q, const R& D, R& tmp, const R& zero)
+  {
+    vfnmadd231ps(r, q, D);
+    if constexpr (IsZmm<R>()) {
+      vcmpps(KReg(jitasm::K7), r, zero, _CMP_LT_OQ);
+      vaddps(r, KReg(jitasm::K7), false, r, D);
+    }
+    else {
+      vcmp(tmp, r, zero, _CMP_LT_OQ);
+      vandps(tmp, tmp, D);
+      vaddps(r, r, tmp);
+    }
+  }
+
+  // x % d, the same as C fmodf (sign of x; NaN for d == 0, x inf or NaN; x for d inf).
+  // q = trunc(|x|/|d|) and r = |x| - q*|d| are exact while |x/d| < 2^24 (q at most one too big, corrected).
+  // Lanes with a larger quotient (rare) are reduced in a loop by D = |d|*2^k, a multiple of |d| with
+  // |r|/D < 2^24: every round is exact and takes 23 bits off the exponent difference, at most 12 rounds.
   template<class R>
   AVS_FORCEINLINE void fmod_ps_avx(R& x, const R& d, const R& zero, Reg& constptr)
   {
-    R aX, aD, aQ, aZ;
+    R aX, aD, aQ, aR, aT, aT2;
+    Reg32 any;
+    const std::string lbl_end = "fmodEnd" + getLabelCount();
+    const std::string lbl_loop = "fmodLoop" + getLabelCount();
     vandps(aX, x, cptr<R>(constptr, elabsmask)); /* |x| */
     vandps(aD, d, cptr<R>(constptr, elabsmask)); /* |d| */
     vdivps(aQ, aX, aD);
+    // large quotient, x finite, d > 0 (NaN fails the ordered compares)
+    vcmp(aT, aQ, cptr<R>(constptr, elfloat_2p24), _CMP_GE_OQ);
+    vcmp(aT2, aX, cptr<R>(constptr, elfloat_inf), _CMP_LT_OQ);
+    vandps(aT, aT, aT2);
+    vcmp(aT2, aD, zero, _CMP_GT_OQ);
+    vandps(aT, aT, aT2);
     vround(aQ, aQ, FROUND_TO_ZERO | FROUND_NO_EXC); /* q = trunc(|x|/|d|) */
-    vfnmadd231ps(aX, aQ, aD); /* r = |x| - q*|d|, single rounding: exact */
-    vxorps(aZ, aZ, aZ);
-    if constexpr (IsZmm<R>()) {
-      vcmpps(KReg(jitasm::K7), aX, aZ, _CMP_LT_OQ);
-      vaddps(aX, KReg(jitasm::K7), false, aX, aD); /* r < 0: r += |d| */
+    vmovaps(aR, aX);
+    fmod_rest_avx(aR, aQ, aD, aT2, zero);
+    movmsk_test_any(any, aT);
+    jz(lbl_end);
+    {
+      R adp, e23, kf, Dk, p;
+      // only finite d > 0 and finite x take part, the others: r = 0 by d = 1 (the result is set below)
+      vcmp(aT, aX, cptr<R>(constptr, elfloat_inf), _CMP_LT_OQ);
+      vcmp(aT2, aD, zero, _CMP_GT_OQ);
+      vandps(aT, aT, aT2);
+      vcmp(aT2, aD, cptr<R>(constptr, elfloat_inf), _CMP_LT_OQ);
+      vandps(aT, aT, aT2);
+      vandps(aR, aX, aT);
+      vmovaps(adp, cptr<R>(constptr, elfloat_one));
+      vblendv(adp, adp, aD, aT);
+      // biased exponent of |d| + 23; a denormal |d| * 2^23 is normal and has it in its exponent field
+      vpsrld(e23, adp, 23);
+      vpaddd(e23, e23, cptr<R>(constptr, elint23));
+      vmulps(aT2, adp, cptr<R>(constptr, elfloat_2p23));
+      vpsrld(aT2, aT2, 23);
+      vcmp(aT, adp, cptr<R>(constptr, elmin_norm_pos), _CMP_LT_OQ);
+      vblendv(e23, e23, aT2, aT);
+      L(lbl_loop);
+      // k = exponent(r) - exponent(d) - 23, at least 0: D = |d| * 2^k (three powers of two, k can be up to 277)
+      vpsrld(kf, aR, 23);
+      vpsubd(kf, kf, e23);
+      vcvtdq2ps(kf, kf);
+      vcmp(aT, kf, zero, _CMP_GT_OQ); /* another round needed after this one */
+      vmaxps(kf, kf, zero);
+      vmovaps(Dk, adp);
+      for (int i = 0; i < 2; i++) {
+        vminps(aT2, kf, cptr<R>(constptr, elfloat_100));
+        vsubps(kf, kf, aT2);
+        vcvttps2dq(p, aT2);
+        vpaddd(p, p, cptr<R>(constptr, elc7F));
+        vpslld(p, p, 23);
+        vmulps(Dk, Dk, p);
+      }
+      vcvttps2dq(p, kf);
+      vpaddd(p, p, cptr<R>(constptr, elc7F));
+      vpslld(p, p, 23);
+      vmulps(Dk, Dk, p);
+      vdivps(aQ, aR, Dk);
+      vround(aQ, aQ, FROUND_TO_ZERO | FROUND_NO_EXC);
+      fmod_rest_avx(aR, aQ, Dk, aT2, zero);
+      movmsk_test_any(any, aT);
+      jnz(lbl_loop);
     }
-    else {
-      vcmp(aQ, aX, aZ, _CMP_LT_OQ);
-      vandps(aQ, aQ, aD);
-      vaddps(aX, aX, aQ); /* r < 0: r += |d| */
-    }
-    vcmp(aD, aD, aZ, _CMP_EQ_OQ); /* d == 0 */
-    vandps(x, x, cptr<R>(constptr, elsignmask));
-    vorps(x, x, aX); /* sign of x */
-    vorps(x, x, aD); /* d == 0: NaN */
+    L(lbl_end);
+    vandps(aQ, x, cptr<R>(constptr, elsignmask));
+    vorps(aQ, aQ, aR); /* sign of x */
+    vcmp(aT, aD, cptr<R>(constptr, elfloat_inf), _CMP_EQ_OQ);
+    vblendv(aQ, aQ, x, aT); /* d inf: x */
+    vcmp(aT, aX, cptr<R>(constptr, elfloat_inf), _CMP_NLT_UQ); /* x inf or NaN */
+    vcmp(aT2, aD, zero, _CMP_EQ_OQ); /* d == 0 */
+    vorps(aT, aT, aT2);
+    vcmp(aT2, aD, aD, _CMP_UNORD_Q); /* d NaN */
+    vorps(aT, aT, aT2);
+    vorps(x, aQ, aT); /* NaN */
   }
 
   // Load 8 pixels from [base + offset] and convert them to 8 floats
@@ -2521,6 +2725,8 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
       vpmovzxwd(r, xmmword_ptr[base + offset]);
       vcvtdq2ps(r, r);
     }
+    else if (op == opLoadRelSrcF16) // 16 bit float, F16C
+      vcvtph2ps(r, xmmword_ptr[base + offset]);
     else // opLoadRelSrcF32
       vmovdqu(r, ymmword_ptr[base + offset]);
   }
@@ -2578,7 +2784,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
   // borderConstant: conv is the scale_inputs conversion of the loaded pixels (before the filler)
   AVS_FORCEINLINE void relLoad8(YmmReg& r, Reg& a, Reg& regptrs, YmmReg& zero, int op, int dx, int bc, XmmReg& filler_r, const ExprLoadConv* conv)
   {
-    const int shift = op == opLoadRelSrc8 ? 0 : op == opLoadRelSrc16 ? 1 : 2; // log2(bytes per pixel)
+    const int shift = op == opLoadRelSrc8 ? 0 : (op == opLoadRelSrc16 || op == opLoadRelSrcF16) ? 1 : 2; // log2(bytes per pixel)
     if (dx == 0) {
       load8AsFloat(r, a, 0, op); // stored pixels need no border handling
       convert8(r, nullptr, conv);
@@ -2619,6 +2825,8 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
       vpmovzxwd(r, ymmword_ptr[base + offset]);
       vcvtdq2ps(r, r);
     }
+    else if (op == opLoadRelSrcF16) // 16 bit float (AVX-512F)
+      vcvtph2ps(r, ymmword_ptr[base + offset]);
     else // opLoadRelSrcF32
       vmovups(r, zmmword_ptr[base + offset]);
   }
@@ -2652,7 +2860,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
   // Fast path: no pixel of the group off-screen, one load. Otherwise four emitRelLoad4 (VEX) at dx, dx + 4, + 8, + 12.
   AVS_FORCEINLINE void relLoad16z(ZmmReg& r, Reg& a, Reg& regptrs, ZmmReg& zero, int op, int dx, int bc, XmmReg& filler_r, const ExprLoadConv* conv)
   {
-    const int shift = op == opLoadRelSrc8 ? 0 : op == opLoadRelSrc16 ? 1 : 2; // log2(bytes per pixel)
+    const int shift = op == opLoadRelSrc8 ? 0 : (op == opLoadRelSrc16 || op == opLoadRelSrcF16) ? 1 : 2; // log2(bytes per pixel)
     if (dx == 0) {
       load16AsFloat(r, a, 0, op);
       convert16(r, conv);
@@ -2696,7 +2904,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
   // Fast path: a single check for the whole group; otherwise relLoad8 at dx and dx + 8.
   AVS_FORCEINLINE void relLoad16(YmmReg& r1, YmmReg& r2, Reg& a, Reg& regptrs, YmmReg& zero, int op, int dx, int bc, XmmReg& filler_r, const ExprLoadConv* conv)
   {
-    const int shift = op == opLoadRelSrc8 ? 0 : op == opLoadRelSrc16 ? 1 : 2; // log2(bytes per pixel)
+    const int shift = op == opLoadRelSrc8 ? 0 : (op == opLoadRelSrc16 || op == opLoadRelSrcF16) ? 1 : 2; // log2(bytes per pixel)
     if (dx == 0) {
       load8AsFloat(r1, a, 0, op); // stored pixels need no border handling
       load8AsFloat(r2, a, 8 << shift, op);
@@ -2794,7 +3002,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
         splat(r);
         stack.push_back(r);
       }
-      else if (iter.op == opLoadRelSrc8 || iter.op == opLoadRelSrc16 || iter.op == opLoadRelSrcF32) {
+      else if (iter.op == opLoadRelSrc8 || iter.op == opLoadRelSrc16 || iter.op == opLoadRelSrcF32 || iter.op == opLoadRelSrcF16) {
         // either dx or dy is nonzero
         Reg a;
         mov(a, ptr[regptrs + sizeof(void *) * (iter.e.ival + RWPTR_START_OF_INPUTS)]); // current pixel group of current line
@@ -2910,7 +3118,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
           tailMask(r[LN - 1], zero, mask);
         stack.push_back(r);
       }
-      else if (iter.op == opLoadSrcF16) { // not supported in avs+
+      else if (iter.op == opLoadSrcF16) { // 16 bit float, F16C (AVX-512F for zmm)
         Lanes r;
         Reg a;
         mov(a, ptr[regptrs + sizeof(void *) * (iter.e.ival + RWPTR_START_OF_INPUTS)]);
@@ -3059,7 +3267,7 @@ struct ExprEvalAvx2 : public jitasm::function<void, ExprEvalAvx2, uint8_t *, con
           else vmovups(ymmword_ptr[a + 32 * i], t1[i]);
         }
       }
-      else if (iter.op == opStoreF16) { // not supported in avs+
+      else if (iter.op == opStoreF16) { // 16 bit float, round to nearest even (imm 0), F16C (AVX-512F for zmm)
         auto t1 = pop();
         Reg a;
         mov(a, ptr[regptrs]);
@@ -4118,6 +4326,12 @@ public:
       dst[x + i] = stacktop[i];
   }
 
+  // 16 bit float: round to nearest even, as the JIT's vcvtps2ph
+  inline void storeHalf(uint16_t* dst, int x) {
+    for (int i = 0; i < VectorSize; ++i)
+      dst[x + i] = float_to_half(stacktop[i]);
+  }
+
   // Store variable
   inline void storeVar(int index) {
     for (int i = 0; i < VectorSize; ++i)
@@ -4166,6 +4380,12 @@ public:
       case opLoadRelSrcF32:
         loadRelSource<float>(reinterpret_cast<const float*>(srcp[vops_current->e.ival]), x, y, vops_current->dx, vops_current->dy, vops_current->bc, vops_current->filler, vops_current->conv, w, h, src_stride[vops_current->e.ival]);
         break;
+      case opLoadSrcF16:
+        loadSource<HalfPixel>(reinterpret_cast<const HalfPixel*>(srcp[vops_current->e.ival]), x);
+        break;
+      case opLoadRelSrcF16:
+        loadRelSource<HalfPixel>(reinterpret_cast<const HalfPixel*>(srcp[vops_current->e.ival]), x, y, vops_current->dx, vops_current->dy, vops_current->bc, vops_current->filler, vops_current->conv, w, h, src_stride[vops_current->e.ival]);
+        break;
       case opLoadConst:
         push_and_broadcast(vops_current->e.fval);
         break;
@@ -4195,6 +4415,9 @@ public:
         goto loopend;
       case opStoreF32:
         store(reinterpret_cast<float*>(dstp), x);
+        goto loopend;
+      case opStoreF16:
+        storeHalf(reinterpret_cast<uint16_t*>(dstp), x);
         goto loopend;
 
       case opDup: dup(vops_current->e.ival); break;
@@ -4454,6 +4677,26 @@ void Exprfilter::processFrame(int plane, int w, int h, int pixels_per_iter, floa
             stacktop = reinterpret_cast<const float*>(srcp[vops[i].e.ival])[x];
             ++si;
             break;
+          case opLoadSrcF16:
+            stack[si] = stacktop;
+            stacktop = half_to_float(reinterpret_cast<const uint16_t*>(srcp[vops[i].e.ival])[x]);
+            ++si;
+            break;
+          case opLoadRelSrcF16:
+            stack[si] = stacktop;
+            {
+              const int newx = x + vops[i].dx;
+              const int newy = y + vops[i].dy;
+              const int clipIndex = vops[i].e.ival;
+              if (vops[i].bc == borderConstant && (newx < 0 || newx >= w || newy < 0 || newy >= h))
+                stacktop = vops[i].filler;
+              else {
+                const uint16_t* srcp2 = reinterpret_cast<const uint16_t*>(srcp_orig[clipIndex] + borderIndex(newy, h, vops[i].bc) * src_stride[clipIndex]);
+                stacktop = vops[i].conv.apply(half_to_float(srcp2[borderIndex(newx, w, vops[i].bc)])); // conv: borderConstant only
+              }
+            }
+            ++si;
+            break;
           case opLoadRelSrc8:
             stack[si] = stacktop;
             {
@@ -4666,6 +4909,9 @@ void Exprfilter::processFrame(int plane, int w, int h, int pixels_per_iter, floa
             goto loopend;
           case opStoreF32:
             reinterpret_cast<float*>(dstp)[x] = stacktop;
+            goto loopend;
+          case opStoreF16:
+            reinterpret_cast<uint16_t*>(dstp)[x] = float_to_half(stacktop);
             goto loopend;
           case opStoreVar:
             variable_area[vops[i].e.ival] = stacktop;
@@ -5012,7 +5258,9 @@ PVideoFrame __stdcall Exprfilter::GetFrame(int n, IScriptEnvironment *env) {
 
       float val = d.planeFillValue[plane];
       int val_i = 0;
-      if (bits_per_pixel <= 16) {
+      if (vi.IsFloat16())
+        val_i = float_to_half(val); // as opStoreF16
+      else if (bits_per_pixel <= 16) {
         const int max_pixel_value = (1 << bits_per_pixel) - 1;
         val_i = (int)(std::max(0.0f, std::min(val, (float)max_pixel_value)) + 0.5f);
       }
@@ -5037,10 +5285,19 @@ Exprfilter::~Exprfilter() {
     if(d.luts[i]) avs_free(d.luts[i]); // aligned free
 }
 
+// The bit depth the expression sees: 16 bit float is float (32) for scale_inputs, the constants (ymax, range_max...),
+// clamp_float etc.; only the load and store ops (getLoadOp, getStoreOp) and the pixel stepping know the 2 bytes.
+static int ExprBits(const VideoInfo& vi)
+{
+  return vi.IsFloatSample() ? 32 : vi.BitsPerComponent();
+}
+
 static SOperation getLoadOp(const VideoInfo *vi, bool relativeKind) {
   if (!vi)
     return relativeKind ? opLoadRelSrcF32 : opLoadSrcF32;
-  if (vi->BitsPerComponent() == 32) // float, avs has no f16c float
+  if (vi->IsFloat16()) // 16 bit float (V15)
+    return relativeKind ? opLoadRelSrcF16 : opLoadSrcF16;
+  if (vi->BitsPerComponent() == 32) // 32 bit float
     return relativeKind ? opLoadRelSrcF32 : opLoadSrcF32;
   else if (vi->BitsPerComponent() == 8)
     return relativeKind ? opLoadRelSrc8 : opLoadSrc8;
@@ -5049,7 +5306,8 @@ static SOperation getLoadOp(const VideoInfo *vi, bool relativeKind) {
 }
 
 static SOperation getStoreOp(const VideoInfo *vi) {
-  // avs+ has no f16c float
+  if (vi->IsFloat16()) // 16 bit float (V15)
+    return opStoreF16;
   switch (vi->BitsPerComponent()) {
   case 8: return opStore8;
   case 10: return opStore10; // avs+
@@ -5127,7 +5385,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
     // vi_output is new in avs+, and is not used yet
 
     // optional scaling, scale_from bit depth, default scale_to bitdepth, used in scaleb and scalef (yscaleb, yscalef)
-    int targetBitDepth = vi[0]->BitsPerComponent(); // avs+
+    int targetBitDepth = ExprBits(*vi[0]); // avs+; 16 bit float: 32, the float rules
     int autoScaleSourceBitDepth = 8; // avs+ scalable constants are in 8 bit range by default
 
     std::vector<std::string> tokens;
@@ -5391,7 +5649,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           // For integers bit-shift or full-scale-stretch method can be chosen
           // There is no precision loss, since the multiplication/division occurs when original pixels
           // are already loaded as float
-          const int srcBitDepth = vi[loadIndex]->BitsPerComponent();
+          const int srcBitDepth = ExprBits(*vi[loadIndex]);
           const int dstBitDepth = autoScaleSourceBitDepth; // internal precision
           const size_t loadOpIndex = ops.size() - 1; // the load op just added
           ExprLoadConv conv; // the conversion steps after the load
@@ -5480,7 +5738,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = (float)bitsPerComponent;
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5500,7 +5758,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? y8tof(16) : (16 << (bitsPerComponent - 8)); // scale luma min 16
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5515,7 +5773,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? y8tof(235) : (235 << (bitsPerComponent - 8)); // scale luma max 235
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5530,7 +5788,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
 
           float q = bitsPerComponent == 32 ? uv8tof(16) : (16 << (bitsPerComponent - 8)); // scale chroma min 16
           if (shift_float && bitsPerComponent == 32) q += 0.5f;
@@ -5547,7 +5805,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? uv8tof(240) : (240 << (bitsPerComponent - 8)); // scale chroma max 240
           if (shift_float && bitsPerComponent == 32) q += 0.5f;
           LOAD_OP(opLoadConst, q, 0);
@@ -5563,7 +5821,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? 1.0f : (1 << bitsPerComponent); // 1.0, 256, 1024,... 65536
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5578,7 +5836,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           // 0.0 (or -0.5 for 32bit float chroma)
           float q = bitsPerComponent == 32 ? (chroma ? -0.5f : 0.0f) : 0;
           if (chroma && shift_float && bitsPerComponent == 32) q += 0.5f;
@@ -5595,7 +5853,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? 0.0f : 0;
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5610,7 +5868,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           // 1.0 (or 0.5 for 32bit float chroma), 255, 1023,... 65535
           float q = bitsPerComponent == 32 ? (chroma ? + 0.5f : 1.0f) : ((1 << bitsPerComponent) - 1);
           if (chroma && shift_float && bitsPerComponent == 32) q += 0.5f;
@@ -5627,7 +5885,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           // 1.0, 255, 1023,... 65535
           float q = bitsPerComponent == 32 ? 1.0f : ((1 << bitsPerComponent) - 1);
           LOAD_OP(opLoadConst, q, 0);
@@ -5644,7 +5902,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
           // for chroma: range_half is 0.0 for 32bit float (or 0.5 for old float chroma representation)
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? (chroma ? uv8tof(128) : 0.5f) : (1 << (bitsPerComponent - 1)); // 0.5f, 128, 512, ... 32768
           if (chroma && shift_float && bitsPerComponent == 32) q += 0.5f;
           LOAD_OP(opLoadConst, q, 0);
@@ -5660,7 +5918,7 @@ static size_t parseExpression(const std::string &expr, std::vector<ExprOp> &ops,
           if (loadIndex >= numInputs)
             env->ThrowError("Expr: Too few input clips supplied for reference '%s'", tokens[i].c_str());
 
-          int bitsPerComponent = getEffectiveBitsPerComponent(vi[loadIndex]->BitsPerComponent(), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
+          int bitsPerComponent = getEffectiveBitsPerComponent(ExprBits(*vi[loadIndex]), autoconv_conv_float, autoconv_conv_int, autoScaleSourceBitDepth);
           float q = bitsPerComponent == 32 ? 0.5f : (1 << (bitsPerComponent - 1)); // 0.5f, 128, 512, ... 32768
           LOAD_OP(opLoadConst, q, 0);
         }
@@ -5990,6 +6248,7 @@ static int numOperands(uint32_t op) {
         case opLoadRelSrc8:
         case opLoadRelSrc16:
         case opLoadRelSrcF32:
+        case opLoadRelSrcF16:
         case opDup:
         case opLoadSpatialX:
         case opLoadSpatialY:
@@ -6058,6 +6317,7 @@ static bool isLoadOp(uint32_t op) {
         case opLoadRelSrc8:
         case opLoadRelSrc16:
         case opLoadRelSrcF32:
+        case opLoadRelSrcF16:
         case opLoadSpatialX:
         case opLoadSpatialY:
         case opLoadVar:
@@ -6164,6 +6424,7 @@ static void foldConstants(std::vector<ExprOp> &ops, IScriptEnvironment* env) {
         case opLoadRelSrc8:
         case opLoadRelSrc16:
         case opLoadRelSrcF32:
+        case opLoadRelSrcF16:
           // x[dx,dy]:k (constant border mode) takes the filler from the stack top, which
           // must be constant by now.
           // Store it in the op as is (expression's domain, the load op does the scale_inputs
@@ -6358,7 +6619,7 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
   d.vi = vi;
   if (lutmode < 0 || lutmode>2)
     env->ThrowError("'Expr: 'lut' can be 0 (no lut), 1 (lut_x) or 2 (lut_xy)");
-  if (lutmode == 1 && vi.BitsPerComponent() == 32)
+  if (lutmode == 1 && vi.IsFloatSample()) // 32 and 16 bit float
     lutmode = 0; // fallback to realtime
   if (lutmode == 2 && vi.BitsPerComponent() > 14)
     lutmode = 0; // fallback to realtime
@@ -6520,7 +6781,8 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
         d.plane[i] = poProcess;
       }
       else {
-        if (d.vi.BitsPerComponent() == vi_array[0]->BitsPerComponent()) {
+        // the same sample format: 16 bit float and 16 bit integer are both 16 bits
+        if (d.vi.BitsPerComponent() == vi_array[0]->BitsPerComponent() && d.vi.IsFloat16() == vi_array[0]->IsFloat16()) {
           d.plane[i] = poCopy; // copy only when target clip format bit depth == 1st clip's bit depth
           d.planeCopySourceClip[i] = 0; // default source clip from empty expression: first one
           d.clipsUsed[0] = true; // mark clip to have its GetFrame
@@ -6533,7 +6795,10 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
           const bool is_chroma = is_yuv && !is_alpha && i != 0;
           const bool is_full = !is_yuv || is_alpha;
           bits_conv_constants c;
-          get_bits_conv_constants(c, is_chroma, is_full, is_full, vi_array[0]->BitsPerComponent(), d.vi.BitsPerComponent());
+          // 16 bit float acts like the 32 bit float range
+          const int src_bits = vi_array[0]->IsFloat16() ? 32 : vi_array[0]->BitsPerComponent();
+          const int dst_bits = d.vi.IsFloat16() ? 32 : d.vi.BitsPerComponent();
+          get_bits_conv_constants(c, is_chroma, is_full, is_full, src_bits, dst_bits);
           expr[i] = sprintf_c("x %.17g - %.17g * %.17g / %.17g +", (double)c.src_offset, (double)c.dst_span, (double)c.src_span, (double)c.dst_offset);
           d.plane[i] = poProcess;
           plane_is_converted[i] = true;
@@ -6562,7 +6827,7 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
       // optimize constant store, change operation to "fill"
       if (d.plane[i] == poProcess && d.ops[i].size() == 2 && d.ops[i][0].op == opLoadConst) {
         uint32_t op = d.ops[i][1].op;
-        if (op == opStore8 || op == opStore10 || op == opStore12 || op == opStore14 || op == opStore16 || op == opStoreF32)
+        if (op == opStore8 || op == opStore10 || op == opStore12 || op == opStore14 || op == opStore16 || op == opStoreF32 || op == opStoreF16)
         {
           d.plane[i] = poFill;
           d.planeFillValue[i] = d.ops[i][0].e.fval;
@@ -6577,7 +6842,8 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
       {
         const int sourceClip = d.ops[i][0].e.ival;
         // check target vs source bit depth
-        if(d.vi.BitsPerComponent() == vi_array[sourceClip]->BitsPerComponent()) // no 16bit float in avs+
+        // the same sample format: 16 bit float and 16 bit integer are both 16 bits
+        if (d.vi.BitsPerComponent() == vi_array[sourceClip]->BitsPerComponent() && d.vi.IsFloat16() == vi_array[sourceClip]->IsFloat16())
         {
           d.plane[i] = poCopy;
           d.planeCopySourceClip[i] = sourceClip;
@@ -6590,7 +6856,7 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
         for (size_t j = 0; j < d.ops[i].size(); j++) {
           const uint32_t op = d.ops[i][j].op;
           if (op == opLoadSrc8 || op == opLoadSrc16 || op == opLoadSrcF16 || op == opLoadSrcF32 ||
-            op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32)
+            op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32 || op == opLoadRelSrcF16)
           {
             const int sourceClip = d.ops[i][j].e.ival;
             d.clipsUsed[sourceClip] = true;
@@ -6632,7 +6898,7 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
         // relative load with mirror or wrap border modes:
         // the JIT code implements reflects or wraps only once.
         // Offsets needing more will run in C.
-        if ((op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32) && (d.ops[i][j].bc == borderMirror || d.ops[i][j].bc == borderReflect101 || d.ops[i][j].bc == borderWrap)) {
+        if ((op == opLoadRelSrc8 || op == opLoadRelSrc16 || op == opLoadRelSrcF32 || op == opLoadRelSrcF16) && (d.ops[i][j].bc == borderMirror || d.ops[i][j].bc == borderReflect101 || d.ops[i][j].bc == borderWrap)) {
           const int dx = d.ops[i][j].dx;
           const int dy = d.ops[i][j].dy;
           const bool dx_ok = planewidth < 4 || // small planes: compile-time constant mapping, any dx
@@ -6642,6 +6908,13 @@ Exprfilter::Exprfilter(const std::vector<PClip>& _child_array, const std::vector
             d.planeOptAvx2[i] = false;
             d.planeOptSSE2[i] = false;
           }
+        }
+        // 16 bit float load and store: vcvtph2ps / vcvtps2ph need F16C (every AVX2 CPU has it; SSE-only CPUs
+        // before Ivy Bridge do not): without it the plane runs in C
+        if ((op == opLoadSrcF16 || op == opLoadRelSrcF16 || op == opStoreF16) && !(cpuFlags & CPUF_F16C)) {
+          d.planeOptAvx2[i] = false;
+          d.planeOptSSE2[i] = false;
+          break;
         }
         // some trig.functions C only, except Sin and Cos and Atan2 and tan
         if (op == opAsin || op == opAcos || op == opAtan) {

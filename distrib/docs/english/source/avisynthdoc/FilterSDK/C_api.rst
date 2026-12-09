@@ -273,6 +273,10 @@ a double, and ``avs_invoke`` results and variables (``avs_get_var``) keep them t
   | ``avs_is_ya``; deprecated ``avs_is_yuv4xxp16``,          |                                                 |
   | ``avs_is_yuv4xxps``, ``avs_is_y16``, ``avs_is_y32``      |                                                 |
   +----------------------------------------------------------+-------------------------------------------------+
+  | ``avs_is_float16`` (V15)                                 | false: no 16 bit float before V15               |
+  +----------------------------------------------------------+-------------------------------------------------+
+  | ``avs_is_float_sample`` (V15)                            | true for 32 bit float planar formats            |
+  +----------------------------------------------------------+-------------------------------------------------+
   | ``avs_is_channel_mask_known``, ``avs_get_channel_mask``, | false, 0, does nothing                          |
   | ``avs_set_channel_mask`` (V10.1)                         |                                                 |
   +----------------------------------------------------------+-------------------------------------------------+
@@ -992,6 +996,10 @@ Quick list
 | avs_free_map                        | AVS_Map               | 14    |
 +-------------------------------------+-----------------------+-------+
 | avs_apply_message                   | AVS_ScriptEnvironment | 14    |
++-------------------------------------+-----------------------+-------+
+| avs_is_float16                      | AVS_VideoInfo         | 15    |
++-------------------------------------+-----------------------+-------+
+| avs_is_float_sample                 | AVS_VideoInfo         | 15    |
 +-------------------------------------+-----------------------+-------+
 
 
@@ -1768,6 +1776,9 @@ See also: :doc:`VideoInfo struct <VideoInfo>`
 avs_bits_per_component
 ----------------------
 
+16 bit float samples (V15) return 16 as well, like 16 bit integer: check
+:ref:`avs_is_float16 <c_avs_is_float16>`.
+
 See also: :doc:`VideoInfo struct <VideoInfo>`
 
 .. _c_avs_is_444:
@@ -1836,6 +1847,28 @@ avs_is_411
 
 avs_is_ya
 ---------
+
+.. _c_avs_is_float16:
+
+avs_is_float16, avs_is_float_sample
+-----------------------------------
+
+::
+
+    int avs_is_float16(const AVS_VideoInfo * p); // V15
+    int avs_is_float_sample(const AVS_VideoInfo * p); // V15
+
+``avs_is_float16`` returns true for 16 bit float (half precision) samples: the ``AVS_CS_xxxPH``, ``AVS_CS_YH``
+and ``AVS_CS_YAH`` formats. ``avs_is_float_sample`` returns true for float samples of any size, 32 or 16 bit.
+
+``avs_bits_per_component`` is 16 and ``avs_component_size`` is 2 for 16 bit float, the same as for 16 bit
+integer: check ``avs_is_float16`` before a ``uint16_t`` path, and ``avs_is_float_sample`` instead of
+``avs_bits_per_component(vi) == 32`` to choose a float path.
+
+API functions, no inline versions. On an AviSynth before V15 they are missing; the C loader's fallbacks
+(``avisynth_c_loader.h``) give false and "32 bit float" there.
+
+See also: :ref:`IsFloat16 <cplusplus_isfloat16>`
 
 .. _c_avs_subframe_planar_a:
 
@@ -2425,6 +2458,15 @@ avs_get_array_size
 Returns the number of elements of an array value. Nothing to release.
 Call it on array values only (``avs_val_is_array``); a non-array value returns 1, but debug builds assert.
 
+Arrays of more than 32767 elements (3.7.7): only the API functions see them as arrays. Their ``type`` field is
+``'A'`` and their ``array_size`` field is 32767 (it is a 16 bit number), so the inline ``avs_is_array`` and
+``avs_array_size``, and any code reading the fields, do not see an array. A plugin that works with arrays
+uses ``avs_val_is_array``, ``avs_get_array_size``, ``avs_get_array_elt`` and ``avs_val_get_type``.
+Up to 32767 elements nothing changed: ``type`` is ``'a'`` and ``array_size`` is the size.
+A plugin built for an interface before V11 (and an AviSynth 2.5 plugin) cannot read such an array at all:
+passing one to it, as an argument, an ``avs_invoke`` result or a variable (``avs_get_var``), is an error
+("An array of more than 32767 elements cannot be passed to a plugin built for an older interface").
+
 .. _c_avs_val_defined:
 
 avs_val_defined
@@ -2505,7 +2547,9 @@ v14. Returns the type of the value as one of the ``AVS_VALUE_TYPE_xxx`` constant
     AVS_VALUE_TYPE_ARRAY = 'a',     // array of AVS_Value
     AVS_VALUE_TYPE_ERROR = 'e'      // error message string, C interface only
 
-Use it instead of reading the ``type`` field of ``AVS_Value`` directly.
+Use it instead of reading the ``type`` field of ``AVS_Value`` directly. An array of more than 32767 elements
+(3.7.7) is ``AVS_VALUE_TYPE_ARRAY`` here, although its ``type`` field is ``'A'``: see
+:ref:`avs_get_array_size <c_avs_get_array_size>`.
 
 .. _c_avs_prop_get_int_saturated:
 

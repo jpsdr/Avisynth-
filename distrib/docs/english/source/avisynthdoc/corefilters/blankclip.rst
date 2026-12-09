@@ -78,6 +78,9 @@ Syntax and Parameters
     +--------+---------+------------+-------------+------------+--------+
     | **32** | RGBPS   | YUV444PS   | YUV422PS    | YUV420PS   | Y32    |
     +--------+---------+------------+-------------+------------+--------+
+    | **16** | RGBPH   | YUV444PH   | YUV422PH    | YUV420PH   | YH     |
+    | float  |         |            |             |            |        |
+    +--------+---------+------------+-------------+------------+--------+
     | `With an alpha channel`                                           |
     +--------+---------+------------+-------------+------------+--------+
     | **8**  | RGB32   |            |             |            |        |
@@ -97,6 +100,14 @@ Syntax and Parameters
     |        | RGBAP16 |            |             |            |        |
     +--------+---------+------------+-------------+------------+--------+
     | **32** | RGBAPS  | YUVA444PS  | YUVA422PS   | YUVA420PS  |        |
+    +--------+---------+------------+-------------+------------+--------+
+    | **16** | RGBAPH  | YUVA444PH  | YUVA422PH   | YUVA420PH  |        |
+    | float  |         |            |             |            |        |
+    +--------+---------+------------+-------------+------------+--------+
+    | **Note**: 16 bit float (half) formats, AviSynth+ 3.7.7, also have |
+    | ``F16`` names: ``YUV420PF16``, ``RGBPF16``, ``YF16``, ``YAF16``   |
+    | (``YAH``)... Their colors are the same as for 32 bit float,       |
+    | rounded to 16 bit float.                                          |
     +--------+---------+------------+-------------+------------+--------+
     | **Note**: 8-bit color formats (``YV411, YUV411, YUV411P8``) were  |
     | omitted from the table, as are the other 4:1:1/4:4:0/4:1:0        |
@@ -174,6 +185,8 @@ Syntax and Parameters
       range (16–235) `Rec.601`_.
     * Use ``color_yuv`` to specify full range YUV values or a color with a
       different matrix.
+    * Above 8 bits the 8 bit values are scaled: Y, U and V by a shift (limited range, 235 -> 940 at
+      10 bit), RGB and alpha to the full range (255 -> 1023 at 10 bit, 65535 at 16 bit).
 
     Default: $000000
 
@@ -188,6 +201,10 @@ Syntax and Parameters
 
     Specify the color of the clip using an array. Use this to pass exact,
     unscaled color values.
+
+    For 32 and 16 bit float formats the values are taken as-is (e.g. ``0.5``); for 16 bit float
+    they are rounded to the nearest 16 bit float value (round half to even). A value beyond the 16 bit
+    float range (above 65504) gives infinity.
 
     Color order: Y,U,V,A or R,G,B,A
 
@@ -257,6 +274,12 @@ Changelog
 +-----------------+--------------------------------------------------------------+
 | Version         | Changes                                                      |
 +=================+==============================================================+
+| AviSynth+ 3.7.7 | Added 16 bit float (half) pixel_type support (``YUV420PH``,  |
+|                 | ``RGBPH``, ``YH``, ``YAH``...).                              |
+|                 | Fix: YUVA 10-16 bit: the alpha of ``color`` is full          |
+|                 | range (255 -> 1023 / 65535), as for RGB; it was shifted      |
+|                 | (1020 / 65280).                                              |
++-----------------+--------------------------------------------------------------+
 | AviSynth+ 3.7.6 | Added Y+Alpha (``YA8``/``YA10``/.../``YAS``) pixel_type      |
 |                 | support.                                                     |
 +-----------------+--------------------------------------------------------------+

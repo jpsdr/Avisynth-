@@ -21,7 +21,10 @@ Syntax and Parameters
 
     * The first three clips are referenced by lowercase letter x, y and z; use
       'a', 'b' ... 'w' for the rest.
-    * Clips may be YUV(A), RGB(A), or greyscale; 8-16 bit integer or 32 bit float.
+    * Clips may be YUV(A), RGB(A), or greyscale; 8-16 bit integer, 32 bit float or 16 bit float (since 3.7.7).
+    * 16 bit float (half, e.g. ``YUV420PH``) is float in the expression: the same value range, ``scale_inputs``,
+      ``clamp_float`` and constants (``ymax``, ``range_max``...) as for 32 bit float. Loaded exactly, computed in
+      32 bit float, stored rounded to the nearest 16 bit float (round half to even).
     * Width, height and `chroma subsampling`_ should be the same; bit depths can
       be different.
 
@@ -42,7 +45,8 @@ Syntax and Parameters
 
     Set color format of the returned clip.
 
-    * Use :ref:`pixel format strings <color-formats>` like "YV12", "YUV420P8", "YUV444P16", "RGBP10".
+    * Use :ref:`pixel format strings <color-formats>` like "YV12", "YUV420P8", "YUV444P16", "RGBP10", or a 16 bit
+      float one like "YUV420PH" (3.7.7).
     * By default, the output format is the same as the first clip.
 
     Default: ""
@@ -266,7 +270,8 @@ Expressions use 32 bit float precision internally.
 
 For 8..16 bit formats output is rounded and clamped from the internal 32 bit
 float representation to valid 8, 10, ... 16 bits range. 32 bit float output is
-not clamped at all.
+not clamped at all. 16 bit float output is the 32 bit float result rounded to the nearest
+16 bit float (round half to even); not clamped either, values above 65504 become infinity.
 
 Expr language/RPN elements
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -275,8 +280,9 @@ Expr language/RPN elements
   second one, etc.
 * Math: ``* / + -``
 * ``%`` (modulo), same as C ``fmod``: ``x - trunc(x/d)*d``, the result has the sign
-  of ``x``. ``d`` = 0 results in NaN. Since 3.7.6 the JIT (SSE2/AVX2) result is exact while
-  \|x/d\| < 2^24; above that the result is inaccurate.
+  of ``x``. ``d`` = 0, an infinite ``x`` or NaN results in NaN; an infinite ``d`` gives ``x``.
+  Exact in every code path since 3.7.7 (3.7.6: the JIT result was exact only while
+  \|x/d\| < 2^24, above that it could be wrong, even in its sign).
 * Math constant: ``pi``
 * Functions: ``min, max, sqrt, abs, exp, log, pow ^`` (synonyms: ``pow`` and ``^``)
 * ``sqrt`` of a negative number or NaN is 0, on every CPU and also in a constant expression. The same goes for a
@@ -943,7 +949,10 @@ Changelog
 +-----------------+----------------------------------------------------------+
 | Version         | Changes                                                  |
 +=================+==========================================================+
-| 3.7.7           || x64, AVX-512 CPUs: AVX-512 (ZMM) code, 16 pixels per    |
+| 3.7.7           || New: 16 bit float (half) input and output, also         |
+|                 |  relative loads, in every code path (JIT on x86 with     |
+|                 |  F16C, else C; aarch64: NEON JIT).                       |
+|                 || x64, AVX-512 CPUs: AVX-512 (ZMM) code, 16 pixels per    |
 |                 |  register, 32 registers. Same output, 1.6-2.3x faster    |
 |                 |  (memory bound float: about the same).                   |
 |                 || aarch64 (Linux, Windows on ARM64, macOS): NEON          |
@@ -951,6 +960,10 @@ Changelog
 |                 |  math functions give the x86 AVX2 results. Raspberry Pi  |
 |                 |  5, 1920x1080: simple expressions 4-9x, relative pixel   |
 |                 |  kernels 12-35x faster than C.                           |
+|                 || Fix: JIT % (modulo) with a quotient x/d of 2^24 or      |
+|                 |  more: wrong result, even in its sign (x86, aarch64).    |
+|                 |  Now exact, the same as C fmodf; an infinite divisor     |
+|                 |  gives x (was NaN). Bug existed since r2574.             |
 +-----------------+----------------------------------------------------------+
 | 3.7.6           || Fix: round, floor, ceil or trunc before a relative      |
 |                 |  pixel load: crash on AVX2 CPUs; before asin, acos,      |

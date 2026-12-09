@@ -192,13 +192,14 @@ ConvertRGBToYUV444::ConvertRGBToYUV444(PClip src, const char *matrix_name, bool 
       const bool sse2 = !!(env->GetCPUFlags() & CPUF_SSE2);
       const bool sse4 = !!(env->GetCPUFlags() & CPUF_SSE4_1);
       const bool avx2 = !!(env->GetCPUFlags() & CPUF_AVX2);
+      const bool avx512 = (env->GetCPUFlags() & CPUF_AVX512_BASE) == CPUF_AVX512_BASE;
 #endif
       // we really need only alpha conversion function
       const bool fulls = true; // alpha is always full range
       const bool fulld = true; // alpha is always full range
       const int dither_mode = -1;
 #ifdef INTEL_INTRINSICS
-      get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, sse2, sse4, avx2, conv_function, conv_function_chroma, conv_function_a);
+      get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, sse2, sse4, avx2, avx512, conv_function, conv_function_chroma, conv_function_a);
 #elif defined(NEON_INTRINSICS)
       get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, !!(env->GetCPUFlags() & CPUF_ARM_NEON), conv_function, conv_function_chroma, conv_function_a);
 #else
@@ -508,13 +509,14 @@ ConvertYUV444ToRGB::ConvertYUV444ToRGB(PClip src, const char *matrix_name, int _
     const bool sse2 = !!(env->GetCPUFlags() & CPUF_SSE2);
     const bool sse4 = !!(env->GetCPUFlags() & CPUF_SSE4_1);
     const bool avx2 = !!(env->GetCPUFlags() & CPUF_AVX2);
+    const bool avx512 = (env->GetCPUFlags() & CPUF_AVX512_BASE) == CPUF_AVX512_BASE;
 #endif
     // we really need only alpha conversion function
     const bool fulls = true; // alpha is always full range
     const bool fulld = true; // alpha is always full range
     const int dither_mode = -1;
 #ifdef INTEL_INTRINSICS
-    get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, sse2, sse4, avx2, conv_function, conv_function_chroma, conv_function_a);
+    get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, sse2, sse4, avx2, avx512, conv_function, conv_function_chroma, conv_function_a);
 #elif defined(NEON_INTRINSICS)
     get_convert_any_bits_functions(dither_mode, source_bit_depth, target_bit_depth, fulls, fulld, !!(env->GetCPUFlags() & CPUF_ARM_NEON), conv_function, conv_function_chroma, conv_function_a);
 #else
@@ -1616,9 +1618,6 @@ Parameter variants: 444, subsampled YUV, Y only
 AVSValue ConvertToPlanarGeneric::Create(AVSValue& args, const char* filter, bool strip_alpha_legacy_8bit, bool to_yuva, IScriptEnvironment* env) {
   bool converted = false;
 
-  PClip clip = args[0].AsClip();
-  VideoInfo vi = clip->GetVideoInfo();
-
   const bool to_y = strcmp(filter, "ConvertToY") == 0;
   const bool to_420 = strcmp(filter, "ConvertToYUV420") == 0;
   const bool to_422 = strcmp(filter, "ConvertToYUV422") == 0;
@@ -1626,6 +1625,18 @@ AVSValue ConvertToPlanarGeneric::Create(AVSValue& args, const char* filter, bool
   const bool to_440 = strcmp(filter, "ConvertToYUV440") == 0;
   const bool to_410 = strcmp(filter, "ConvertToYUV410") == 0;
   const bool to_444 = strcmp(filter, "ConvertToYUV444") == 0;
+
+  // 16 bit float: through 32 bit float (see convert_float16_wrap)
+  {
+    const int bits_index = to_y ? 2 : (to_420 || to_422 || to_411 || to_440 || to_410) ? 9 : 8;
+    AVSValue wrapped;
+    if (convert_float16_wrap(args, bits_index, true, filter, env,
+      [&](AVSValue a) { return Create(a, filter, strip_alpha_legacy_8bit, to_yuva, env); }, wrapped))
+      return wrapped;
+  }
+
+  PClip clip = args[0].AsClip();
+  VideoInfo vi = clip->GetVideoInfo();
 
   if (vi.IsYUY2()) {
     // use to_y: no need YV16 extra planes when our target is Y only
@@ -1968,8 +1979,15 @@ AVSValue __cdecl ConvertToPlanarGeneric::CreateYUV411(AVSValue args, void* user_
   return Create(args, "ConvertToYUV411", only_8bit, to_yuva, env);
 }
 
-AVSValue __cdecl ConvertToPlanarGeneric::CreateConvertToYUY2(AVSValue args, void*, IScriptEnvironment* env)
+AVSValue __cdecl ConvertToPlanarGeneric::CreateConvertToYUY2(AVSValue args, void* user_data, IScriptEnvironment* env)
 {
+  // 16 bit float source: through 32 bit float (YUY2 output is 8 bit)
+  {
+    AVSValue wrapped;
+    if (convert_float16_wrap(args, 9, false, "ConvertToYUY2", env,
+      [&](AVSValue a) { return CreateConvertToYUY2(a, user_data, env); }, wrapped))
+      return wrapped;
+  }
   PClip clip = args[0].AsClip();
   VideoInfo vi = clip->GetVideoInfo();
 

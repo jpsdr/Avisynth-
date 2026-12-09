@@ -39,6 +39,7 @@
 
 #include <avisynth.h>
 #include "layer.h"
+#include "../core/float16_pointwise.h"
 #include "merge.h"
 #ifdef INTEL_INTRINSICS
 #include "intel/layer_sse.h"
@@ -56,8 +57,11 @@
 
 #include <avs/alignment.h>
 #include "../core/internal.h"
+#include "../core/float16.h"
 #include "../convert/convert_planar.h"
+#include "../convert/convert_float16.h" // HalfRows
 #include <algorithm>
+#include <cstring>
 #include <vector>
 
 // `placement`: chroma location of the (base) clip, same syntax, precedence and default as
@@ -117,6 +121,8 @@ Mask::Mask(PClip _child1, PClip _child2, IScriptEnvironment* env)
 
   if (vi1.BitsPerComponent() != vi2.BitsPerComponent())
     env->ThrowError("Mask error: Components are not of the same bit depths");
+  if (vi1.IsFloat16() != vi2.IsFloat16()) // both 16 bits: integer and 16 bit float do not mix
+    env->ThrowError("Mask error: 16 bit float and 16 bit integer clips do not mix");
 
   vi = vi1;
 
@@ -190,6 +196,25 @@ PVideoFrame __stdcall Mask::GetFrame(int n, IScriptEnvironment* env)
   PVideoFrame src2 = child2->GetFrame(std::min(n, mask_frames - 1), env);
 
   env->MakeWritable(&src1);
+
+  if (vi.IsFloat16()) { // RGBAPH: the 32 bit float greyscale on widened rows
+    HalfRows rows(env, vi.width, 4);
+    BYTE* dstp = src1->GetWritePtr(PLANAR_A);
+    const int dst_pitch = src1->GetPitch(PLANAR_A);
+    const BYTE* srcp_g = src2->GetReadPtr(PLANAR_G);
+    const BYTE* srcp_b = src2->GetReadPtr(PLANAR_B);
+    const BYTE* srcp_r = src2->GetReadPtr(PLANAR_R);
+    const int src_pitch = src2->GetPitch(PLANAR_G);
+    for (int y = 0; y < vi.height; y++) {
+      const float* r = rows.widen(0, srcp_r + (size_t)y * src_pitch, vi.width);
+      const float* g = rows.widen(1, srcp_g + (size_t)y * src_pitch, vi.width);
+      const float* b = rows.widen(2, srcp_b + (size_t)y * src_pitch, vi.width);
+      mask_planar_rgb_float_c(reinterpret_cast<BYTE*>(rows.row(3)), reinterpret_cast<const BYTE*>(r),
+        reinterpret_cast<const BYTE*>(g), reinterpret_cast<const BYTE*>(b), 0, 0, vi.width, 1);
+      rows.store(3, dstp + (size_t)y * dst_pitch, vi.width);
+    }
+    return src1;
+  }
 
   if (vi.IsPlanar()) {
     // planar RGB
@@ -365,7 +390,24 @@ PVideoFrame __stdcall ColorKeyMask::GetFrame(int n, IScriptEnvironment* env)
     const int pitch = frame->GetPitch();
     const int width = vi.width;
 
-    if (pixelsize == 1) {
+    if (vi.IsFloat16()) { // the 32 bit float test on widened R, G, B rows; alpha: 0 or kept as it is
+      const float R = ((color >> 16) & 0xff) / 255.0f;
+      const float G = ((color >> 8) & 0xff) / 255.0f;
+      const float B = (color & 0xff) / 255.0f;
+      const float tol_b = tolB / 255.0f, tol_g = tolG / 255.0f, tol_r = tolR / 255.0f;
+      HalfRows rows(env, width, 3);
+      for (int y = 0; y < vi.height; y++) {
+        const float* r = rows.widen(0, pf_r + (size_t)y * pitch, width);
+        const float* g = rows.widen(1, pf_g + (size_t)y * pitch, width);
+        const float* b = rows.widen(2, pf_b + (size_t)y * pitch, width);
+        uint16_t* a = reinterpret_cast<uint16_t*>(pf_a + (size_t)y * pitch);
+        for (int x = 0; x < width; x++) {
+          const bool key = IsCloseFloat(b[x], B, tol_b) & IsCloseFloat(g[x], G, tol_g) & IsCloseFloat(r[x], R, tol_r);
+          a[x] = key ? 0 : a[x]; // 0: the 16 bit float code of 0.0f
+        }
+      }
+    }
+    else if (pixelsize == 1) {
       const int R = (color >> 16) & 0xff;
       const int G = (color >> 8) & 0xff;
       const int B = color & 0xff;
@@ -549,7 +591,11 @@ PVideoFrame ResetMask::GetFrame(int n, IScriptEnvironment* env)
 AVSValue ResetMask::Create(AVSValue args, void*, IScriptEnvironment* env)
 {
   check_float_params(args, "ResetMask", { { 1, "mask" }, { 2, "opacity" } }, env);
-  return new ResetMask(args[0].AsClip(), args[1], args[2], env);
+  PClip child = args[0].AsClip();
+  auto make = [&](PClip c) -> PClip { return new ResetMask(c, args[1], args[2], env); };
+  if (child->GetVideoInfo().IsFloat16())
+    return Float16Pointwise(child, true, make, env); // the alpha table is constant: a fill
+  return make(child);
 }
 
 
@@ -930,7 +976,13 @@ PVideoFrame Invert::GetFrame(int n, IScriptEnvironment* env)
 
 AVSValue Invert::Create(AVSValue args, void*, IScriptEnvironment* env)
 {
-  return new Invert(args[0].AsClip(), args[0].AsClip()->GetVideoInfo().IsRGB() ? args[1].AsString("RGBA") : args[1].AsString("YUVA"), env);
+  PClip child = args[0].AsClip();
+  const char* channels = child->GetVideoInfo().IsRGB() ? args[1].AsString("RGBA") : args[1].AsString("YUVA");
+  auto make = [&](PClip c) -> PClip { return new Invert(c, channels, env); };
+  // 16 bit float: one table per plane from the 32 bit float code
+  if (child->GetVideoInfo().IsFloat16())
+    return Float16Pointwise(child, true, make, env);
+  return make(child);
 }
 
 
@@ -953,6 +1005,8 @@ ShowChannel::ShowChannel(PClip _child, const char* pixel_type, int _channel, ISc
   input_type_is_planar = vi.IsPlanar();
 
   int orig_channel = channel;
+  // 16 bit float (planar only): the target must be 16 bit float as well; the samples are copied as they are
+  const bool source_is_half = vi.IsFloat16();
 
   // A channel
   // IsYUVA() is also true for YA()
@@ -994,7 +1048,9 @@ ShowChannel::ShowChannel(PClip _child, const char* pixel_type, int _channel, ISc
     if (vi.IsPlanar()) {
       // YUV, planar RGB or Y
       // always alphaless planar RGB output
-      switch (bits_per_pixel) {
+      if (source_is_half) // bits_per_pixel == 16 special
+        vi.pixel_type = VideoInfo::CS_RGBPH;
+      else switch (bits_per_pixel) {
       case 8: vi.pixel_type = VideoInfo::CS_RGBP8; break;
       case 10: vi.pixel_type = VideoInfo::CS_RGBP10; break;
       case 12: vi.pixel_type = VideoInfo::CS_RGBP12; break;
@@ -1021,7 +1077,9 @@ ShowChannel::ShowChannel(PClip _child, const char* pixel_type, int _channel, ISc
     //                rgb (planar) is of any bit depths
     //                YUV,Y: 420
       // RGB source, when only 'yuv' is given, convert to 444
-    switch (bits_per_pixel) {
+    if (source_is_half) // bits_per_pixel == 16 special
+      vi.pixel_type = VideoInfo::CS_YUV444PH;
+    else switch (bits_per_pixel) {
     case 8: vi.pixel_type = VideoInfo::CS_YV24; break;
     case 10: vi.pixel_type = VideoInfo::CS_YUV444P10; break;
     case 12: vi.pixel_type = VideoInfo::CS_YUV444P12; break;
@@ -1037,19 +1095,26 @@ ShowChannel::ShowChannel(PClip _child, const char* pixel_type, int _channel, ISc
     // first try
     // Append bit depth and check
     std::string format = pixel_type;
-    // RGBP --> RGBPS, Y -> Y16, YUV420 -> YUV420P10
+    // RGBP --> RGBPS, Y -> Y16, YUV420 -> YUV420P10; 16 bit float: YH, RGBPH, YUV420PH
     if (!lstrcmpi(pixel_type, "y")) {
-      format = format + std::to_string(bits_per_pixel); // Y8..Y16, also Y32
+      if (source_is_half)
+        format = format + "H"; // YH
+      else
+        format = format + std::to_string(bits_per_pixel); // Y8..Y16, also Y32
     }
     else if (!lstrcmpi(pixel_type, "rgbp") || !lstrcmpi(pixel_type, "rgbap")) {
-      if (bits_per_pixel == 32)
+      if (source_is_half)
+        format = format + "H"; // RGBAPH
+      else if (bits_per_pixel == 32)
         format = format + "S"; // RGBAPS
       else
         format = format + std::to_string(bits_per_pixel); // RGBP16
     }
     else {
       // hopefully like "yuv420" or "yuva444"
-      if (bits_per_pixel == 32)
+      if (source_is_half)
+        format = format + "PH"; // YUV420PH
+      else if (bits_per_pixel == 32)
         format = format + "PS"; // YUV420PS
       else
         format = format + "P" + std::to_string(bits_per_pixel); // YUV420P16
@@ -1107,6 +1172,9 @@ ShowChannel::ShowChannel(PClip _child, const char* pixel_type, int _channel, ISc
 
   if (target_bits_per_pixel != bits_per_pixel)
     env->ThrowError("Show%s: source bit depth must be %d for %s", ShowText[orig_channel], target_bits_per_pixel, pixel_type);
+  // both 16 bits: 16 bit float and 16 bit integer do not mix (packed RGB64 targets have no 16 bit float either)
+  if (vi.IsFloat16() != source_is_half)
+    env->ThrowError("Show%s: 16 bit float source needs a 16 bit float pixel_type and vice versa (%s)", ShowText[orig_channel], pixel_type);
 
   target_hasalpha = vi.IsRGB32() || vi.IsRGB64() || vi.IsPlanarRGBA() || vi.IsYUVA();
   source_hasalpha = input_type == VideoInfo::CS_BGR32 || input_type == VideoInfo::CS_BGR64 || input_type_is_planar_rgba || input_type_is_yuva;
@@ -1487,7 +1555,12 @@ PVideoFrame ShowChannel::GetFrame(int n, IScriptEnvironment* env)
           BYTE* dstp_v = dst->GetWritePtr(PLANAR_V);
           switch (pixelsize) {
           case 1: fill_chroma<uint8_t>(dstp_u, dstp_v, dstheight, uvrowsize, uvpitch, (uint8_t)0x80); break;
-          case 2: fill_chroma<uint16_t>(dstp_u, dstp_v, dstheight, uvrowsize, uvpitch, 1 << (vi.BitsPerComponent() - 1)); break;
+          case 2:
+            if (vi.IsFloat16())
+              fill_chroma<uint16_t>(dstp_u, dstp_v, dstheight, uvrowsize, uvpitch, float_to_half(chroma_center_f));
+            else
+              fill_chroma<uint16_t>(dstp_u, dstp_v, dstheight, uvrowsize, uvpitch, 1 << (vi.BitsPerComponent() - 1));
+            break;
           case 4: fill_chroma<float>(dstp_u, dstp_v, dstheight, uvrowsize, uvpitch, chroma_center_f); break;
           }
         }
@@ -1558,7 +1631,10 @@ PVideoFrame ShowChannel::GetFrame(int n, IScriptEnvironment* env)
             fill_plane<uint8_t>(dstp_a, heightA, dst_rowsizeA, dst_pitchA, 0xFF);
             break;
           case 2:
-            fill_plane<uint16_t>(dstp_a, heightA, dst_rowsizeA, dst_pitchA, (1 << vi.BitsPerComponent()) - 1);
+            if (vi.IsFloat16())
+              fill_plane<uint16_t>(dstp_a, heightA, dst_rowsizeA, dst_pitchA, float_to_half(1.0f));
+            else
+              fill_plane<uint16_t>(dstp_a, heightA, dst_rowsizeA, dst_pitchA, (1 << vi.BitsPerComponent()) - 1);
             break;
           case 4:
             fill_plane<float>(dstp_a, heightA, dst_rowsizeA, dst_pitchA, 1.0f);
@@ -1605,6 +1681,9 @@ MergeRGB::MergeRGB(PClip _child, PClip _blue, PClip _green, PClip _red, PClip _a
   if ((vi.BitsPerComponent() != viB.BitsPerComponent()) || (vi.BitsPerComponent() != viG.BitsPerComponent()) ||
     (vi.BitsPerComponent() != viR.BitsPerComponent()) || (vi.BitsPerComponent() != viA.BitsPerComponent()))
     env->ThrowError("%s: All clips must have the same bit depth.", myname);
+  const bool half = viR.IsFloat16(); // 16 bit float: planar RGB(A)PH target
+  if (viB.IsFloat16() != half || viG.IsFloat16() != half || viA.IsFloat16() != half)
+    env->ThrowError("%s: All clips must have the same bit depth.", myname);
 
   if ((vi.width != viB.width) || (vi.width != viG.width) || (vi.width != viR.width) || (vi.width != viA.width))
     env->ThrowError("%s: All clips must have the same width.", myname);
@@ -1628,14 +1707,15 @@ MergeRGB::MergeRGB(PClip _child, PClip _blue, PClip _green, PClip _red, PClip _a
   //   - any of the input clips is planar rgb
 
   if (!lstrcmpi(pixel_type, "rgb") ||
-    (empty_pixel_type && (is_any_planar_rgb || (bits_per_pixel != 8 && bits_per_pixel != 16))))
+    (empty_pixel_type && (is_any_planar_rgb || half || (bits_per_pixel != 8 && bits_per_pixel != 16))))
   {
     switch (bits_per_pixel) {
     case 8: vi.pixel_type = alpha ? VideoInfo::CS_RGBAP8 : VideoInfo::CS_RGBP8; break;
     case 10: vi.pixel_type = alpha ? VideoInfo::CS_RGBAP10 : VideoInfo::CS_RGBP10; break;
     case 12: vi.pixel_type = alpha ? VideoInfo::CS_RGBAP12 : VideoInfo::CS_RGBP12; break;
     case 14: vi.pixel_type = alpha ? VideoInfo::CS_RGBAP14 : VideoInfo::CS_RGBP14; break;
-    case 16: vi.pixel_type = alpha ? VideoInfo::CS_RGBAP16 : VideoInfo::CS_RGBP16; break;
+    case 16: vi.pixel_type = half ? (alpha ? VideoInfo::CS_RGBAPH : VideoInfo::CS_RGBPH)
+                                  : (alpha ? VideoInfo::CS_RGBAP16 : VideoInfo::CS_RGBP16); break;
     case 32: vi.pixel_type = alpha ? VideoInfo::CS_RGBAPS : VideoInfo::CS_RGBPS; break;
     }
   }
@@ -1655,17 +1735,21 @@ MergeRGB::MergeRGB(PClip _child, PClip _blue, PClip _green, PClip _red, PClip _a
     std::string format = pixel_type;
     // RGBP --> RGBPS, Y -> Y16, YUV420 -> YUV420P10
     if (!lstrcmpi(pixel_type, "y")) {
-      format = format + std::to_string(bits_per_pixel); // Y8..Y16, also Y32
+      format = format + (half ? "H" : std::to_string(bits_per_pixel)); // Y8..Y16, also Y32, YH
     }
     else if (!lstrcmpi(pixel_type, "rgbp") || !lstrcmpi(pixel_type, "rgbap")) {
-      if (bits_per_pixel == 32)
+      if (half)
+        format = format + "H"; // RGBAPH
+      else if (bits_per_pixel == 32)
         format = format + "S"; // RGBAPS
       else
         format = format + std::to_string(bits_per_pixel); // RGBP16
     }
     else {
       // hopefully like "yuv420" or "yuva444"
-      if (bits_per_pixel == 32)
+      if (half)
+        format = format + "PH"; // YUV420PH
+      else if (bits_per_pixel == 32)
         format = format + "PS"; // YUV420PS
       else
         format = format + "P" + std::to_string(bits_per_pixel); // YUV420P16
@@ -1681,7 +1765,7 @@ MergeRGB::MergeRGB(PClip _child, PClip _blue, PClip _green, PClip _red, PClip _a
     vi.pixel_type = new_pixel_type;
   }
 
-  if (vi.BitsPerComponent() != bits_per_pixel)
+  if (vi.BitsPerComponent() != bits_per_pixel || vi.IsFloat16() != half)
     env->ThrowError("%s: target bit depth (%d) must match with sources (%d)", myname, vi.BitsPerComponent(), bits_per_pixel);
 
   if (!vi.IsRGB())
@@ -1970,10 +2054,21 @@ PVideoFrame MergeRGB::GetFrame(int n, IScriptEnvironment* env)
 
 AVSValue MergeRGB::Create(AVSValue args, void* mode, IScriptEnvironment* env)
 {
+  const int n = mode ? 4 : 3;
+  PClip c[4];
+  bool any_float32 = false;
+  for (int i = 0; i < n; i++) {
+    c[i] = args[i].AsClip();
+    any_float32 |= c[i]->GetVideoInfo().BitsPerComponent() == 32;
+  }
+  // 16 bit float with 32 bit float: widened, as the other filters do
+  for (int i = 0; i < n; i++)
+    if (any_float32 && c[i]->GetVideoInfo().IsFloat16())
+      c[i] = Float16ToFloat32(c[i], env);
   if (mode) // ARGB
-    return new MergeRGB(args[0].AsClip(), args[3].AsClip(), args[2].AsClip(), args[1].AsClip(), args[0].AsClip(), args[4].AsString(""), env);
+    return new MergeRGB(c[0], c[3], c[2], c[1], c[0], args[4].AsString(""), env);
   else      // RGB[type]
-    return new MergeRGB(args[0].AsClip(), args[2].AsClip(), args[1].AsClip(), args[0].AsClip(), 0, args[3].AsString(""), env);
+    return new MergeRGB(c[0], c[2], c[1], c[0], 0, args[3].AsString(""), env);
 }
 
 
@@ -2341,6 +2436,32 @@ static void layer_rgb32_lighten_darken_c(BYTE* dstp8, const BYTE* ovrp8, int dst
 
 
 
+// A copy of frame (format vi) widened to w x h (on the subsampling grid), the last column and row repeated
+static PVideoFrame PadOverlayEdges(const PVideoFrame& frame, const VideoInfo& vi, int w, int h, IScriptEnvironment* env)
+{
+  VideoInfo vp = vi;
+  vp.width = w;
+  vp.height = h;
+  PVideoFrame dst = env->NewVideoFrameP(vp, const_cast<PVideoFrame*>(&frame));
+  const int pixelsize = vi.ComponentSize();
+  const int planes_yuva[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
+  const int np = vi.IsY() ? 1 : vi.NumComponents();
+  for (int i = 0; i < np; i++) {
+    const int p = planes_yuva[i];
+    const int sw = frame->GetRowSize(p) / pixelsize, sh = frame->GetHeight(p);
+    const int dw = dst->GetRowSize(p) / pixelsize, dh = dst->GetHeight(p);
+    const int spitch = frame->GetPitch(p), dpitch = dst->GetPitch(p);
+    for (int y = 0; y < dh; y++) {
+      const BYTE* sp = frame->GetReadPtr(p) + (size_t)std::min(y, sh - 1) * spitch;
+      BYTE* dp = dst->GetWritePtr(p) + (size_t)y * dpitch;
+      memcpy(dp, sp, (size_t)sw * pixelsize);
+      for (int x = sw; x < dw; x++)
+        memcpy(dp + (size_t)x * pixelsize, sp + (size_t)(sw - 1) * pixelsize, pixelsize);
+    }
+  }
+  return dst;
+}
+
 PVideoFrame __stdcall Layer::GetFrame(int n, IScriptEnvironment* env)
 {
   PVideoFrame src1 = child1->GetFrame(n, env);
@@ -2350,6 +2471,27 @@ PVideoFrame __stdcall Layer::GetFrame(int n, IScriptEnvironment* env)
   PVideoFrame src2 = child2->GetFrame(std::min(n, overlay_frames - 1), env);
 
   env->MakeWritable(&src1);
+
+  // Subsampled YUV at an odd x / y inside the base: the last partial chroma column / row (see the ceiling formula
+  // below) reads one overlay chroma sample and 1 << subsampling mask samples past the overlay's edge. As Overlay
+  // does (it clamps to its mask), those reads get the overlay's last column / row: an edge padded copy then.
+  bool pad_overlay = false;
+  int pad_w = 0, pad_h = 0;
+  if ((vi.IsYUV() || vi.IsYUVA()) && !vi.IsY() && vi.IsPlanar()) {
+    const VideoInfo& vi2 = child2->GetVideoInfo();
+    const int ws = vi.GetPlaneWidthSubsampling(PLANAR_U), hs = vi.GetPlaneHeightSubsampling(PLANAR_U);
+    const int wm = (1 << ws) - 1, hm = (1 << hs) - 1;
+    pad_w = xsrc + ((((xdest & wm) + xcount + wm) >> ws) << ws);
+    pad_h = ysrc + ((((ydest & hm) + ycount + hm) >> hs) << hs);
+    pad_w = (pad_w + wm) & ~wm;
+    pad_h = (pad_h + hm) & ~hm;
+    pad_overlay = pad_w > vi2.width || pad_h > vi2.height;
+    if (pad_overlay) {
+      pad_w = std::max(pad_w, vi2.width);
+      pad_h = std::max(pad_h, vi2.height);
+      src2 = PadOverlayEdges(src2, vi2, pad_w, pad_h, env);
+    }
+  }
 
   // Separate per-pixel blend weight, shared by the packed RGB, YUV(A) and planar RGB(A) paths.
   // mask_child is set only for pre-inverted Subtract (see Layer::Create): ExtractA of the
@@ -2362,6 +2504,8 @@ PVideoFrame __stdcall Layer::GetFrame(int n, IScriptEnvironment* env)
   int separate_mask_pitch = 0;
   if (mask_child) {
     mask_frame = mask_child->GetFrame(std::min(n, overlay_frames - 1), env);
+    if (pad_overlay)
+      mask_frame = PadOverlayEdges(mask_frame, mask_child->GetVideoInfo(), pad_w, pad_h, env);
     separate_mask_pitch = mask_frame->GetPitch(PLANAR_Y);
     separate_maskp = mask_frame->GetReadPtr(PLANAR_Y) + separate_mask_pitch * ysrc + xsrc * vi.ComponentSize();
   }
@@ -2746,6 +2890,8 @@ PVideoFrame __stdcall Layer::GetFrame(int n, IScriptEnvironment* env)
         // column/row is included when xdest (or ydest) is misaligned to the chroma grid.
         const int ws_mask = (1 << ws) - 1;
         const int hs_mask = (1 << hs) - 1;
+        // The last partial column / row may need overlay data past the overlay's edge: GetFrame pads the overlay
+        // (and the separate mask) then, see PadOverlayEdges.
         const int currentwidth = (ws > 0) ? ((xdest & ws_mask) + width + ws_mask) >> ws : width;
         const int currentheight = (hs > 0) ? ((ydest & hs_mask) + height + hs_mask) >> hs : height;
 
@@ -3021,9 +3167,53 @@ PVideoFrame __stdcall Layer::GetFrame(int n, IScriptEnvironment* env)
 }
 
 
+// 16 bit float: the 32 bit float Layer on the overlay's window only. The base window, rounded out to the chroma
+// grid, is cropped and widened; the result is rounded to 16 bit float and pasted back. Samples outside the window
+// are not touched. A 16 bit float overlay is widened whole; a 32 bit float base gives 32 bit float.
+static AVSValue LayerFloat16(AVSValue args, IScriptEnvironment* env)
+{
+  PClip base = args[0].AsClip();
+  PClip overlay = args[1].AsClip();
+  const VideoInfo vi1 = base->GetVideoInfo();
+  const VideoInfo vi2 = overlay->GetVideoInfo();
+  if (vi2.IsFloat16())
+    overlay = Float16ToFloat32(overlay, env);
+  auto layer_float = [&](PClip b, int x, int y) {
+    AVSValue a[10] = { b, overlay, args[2], args[3], x, y, args[6], args[7], args[8], args[9] };
+    return Layer::Create(AVSValue(a, 10), nullptr, env).AsClip();
+  };
+  const int ofsX = args[4].AsInt(0);
+  const int ofsY = args[5].AsInt(0);
+  if (!vi1.IsFloat16())
+    return layer_float(base, ofsX, ofsY);
+
+  // the window, as in the constructor
+  const int xdest = std::max(ofsX, 0), ydest = std::max(ofsY, 0);
+  const int xsrc = ofsX < 0 ? -ofsX : 0, ysrc = ofsY < 0 ? -ofsY : 0;
+  const int xcount = (vi1.width < ofsX + vi2.width) ? vi1.width - xdest : vi2.width - xsrc;
+  const int ycount = (vi1.height < ofsY + vi2.height) ? vi1.height - ydest : vi2.height - ysrc;
+  const bool sub = (vi1.IsYUV() || vi1.IsYUVA()) && !vi1.IsY() && !vi1.IsYA();
+  const int wmask = sub ? (1 << vi1.GetPlaneWidthSubsampling(PLANAR_U)) - 1 : 0;
+  const int hmask = sub ? (1 << vi1.GetPlaneHeightSubsampling(PLANAR_U)) - 1 : 0;
+  const int x0 = xdest & ~wmask, y0 = ydest & ~hmask;
+  const int x1 = std::min(vi1.width, (xdest + xcount + wmask) & ~wmask);
+  const int y1 = std::min(vi1.height, (ydest + ycount + hmask) & ~hmask);
+
+  if (xcount <= 0 || ycount <= 0 || (x0 == 0 && y0 == 0 && x1 == vi1.width && y1 == vi1.height)) {
+    PClip r = Float32ToFloat16(layer_float(Float16ToFloat32(base, env), ofsX, ofsY), env); // checks the arguments
+    return (xcount <= 0 || ycount <= 0) ? base : r;
+  }
+  AVSValue crop_args[5] = { base, x0, y0, x1 - x0, y1 - y0 };
+  PClip window = env->Invoke("Crop", AVSValue(crop_args, 5)).AsClip();
+  window = Float32ToFloat16(layer_float(Float16ToFloat32(window, env), ofsX - x0, ofsY - y0), env);
+  return Float16Paste(base, window, x0, y0);
+}
+
 AVSValue __cdecl Layer::Create(AVSValue args, void*, IScriptEnvironment* env)
 {
   check_float_params(args, "Layer", { { 8, "opacity" } }, env);
+  if (args[0].AsClip()->GetVideoInfo().IsFloat16() || args[1].AsClip()->GetVideoInfo().IsFloat16())
+    return LayerFloat16(args, env);
   const VideoInfo& vi1 = args[0].AsClip()->GetVideoInfo();
   const VideoInfo& vi2 = args[1].AsClip()->GetVideoInfo();
 
@@ -3215,6 +3405,21 @@ static void subtract_plane(BYTE* src1p, const BYTE* src2p, int src1_pitch, int s
   }
 }
 
+using subtract_plane_fn = void (*)(BYTE* src1p, const BYTE* src2p, int src1_pitch, int src2_pitch, int width, int height, int bits_per_pixel);
+
+// 16 bit float: subtract_plane<float> on widened rows of both clips, rounded once
+static void subtract_plane_half(BYTE* src1p, const BYTE* src2p, int src1_pitch, int src2_pitch, int width, int height,
+  subtract_plane_fn fn, HalfRows& rows)
+{
+  for (int y = 0; y < height; y++) {
+    BYTE* d = src1p + (size_t)y * src1_pitch;
+    float* a = rows.widen(0, d, width);
+    const float* b = rows.widen(1, src2p + (size_t)y * src2_pitch, width);
+    fn(reinterpret_cast<BYTE*>(a), reinterpret_cast<const BYTE*>(b), 0, 0, width, 1, 32);
+    rows.store(0, d, width);
+  }
+}
+
 PVideoFrame __stdcall Subtract::GetFrame(int n, IScriptEnvironment* env)
 {
   PVideoFrame src1 = child1->GetFrame(n, env);
@@ -3230,6 +3435,22 @@ PVideoFrame __stdcall Subtract::GetFrame(int n, IScriptEnvironment* env)
 
   int width = row_size / pixelsize;
   int height = vi.height;
+
+  if (vi.IsFloat16()) { // planar only; the planes and levels of the 32 bit float code below, alpha kept
+    HalfRows rows(env, vi.width, 2);
+    const bool yuv = vi.IsYUV() || vi.IsYUVA();
+    const int planes_yuv[3] = { PLANAR_Y, PLANAR_U, PLANAR_V };
+    const int planes_rgb[3] = { PLANAR_G, PLANAR_B, PLANAR_R };
+    const int nplanes = vi.IsY() || vi.IsYA() ? 1 : 3; // greyscale: Y only (no U plane, as below)
+    for (int p = 0; p < nplanes; p++) {
+      const int plane = yuv ? planes_yuv[p] : planes_rgb[p];
+      const subtract_plane_fn fn = !yuv ? subtract_plane<float, 128, false, false> :
+        p == 0 ? subtract_plane<float, 126, false, true> : subtract_plane<float, 128, true, true>;
+      subtract_plane_half(src1->GetWritePtr(plane), src2->GetReadPtr(plane), src1->GetPitch(plane), src2->GetPitch(plane),
+        src1->GetRowSize(plane) / 2, src1->GetHeight(plane), fn, rows);
+    }
+    return src1;
+  }
 
   if (vi.IsPlanar() && (vi.IsYUV() || vi.IsYUVA())) {
     // alpha

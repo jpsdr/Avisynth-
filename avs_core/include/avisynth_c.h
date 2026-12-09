@@ -160,6 +160,10 @@
 // 20261203 V14.2 Scripts: a UTF-8 BOM at the start of a script (Import, Eval, also avs_invoke "Eval" text) marks
 //              it as UTF-8: the BOM is skipped, and in such a script an optional [utf8]b parameter that the
 //              script did not pass gets true. No API change.
+// 20261206 V15 Float16 (half precision float) samples: AVS_CS_SAMPLE_BITS_F16 (sample bits code 3), AVS_CS_xxxPH,
+//              AVS_CS_YH, AVS_CS_YAH constants. avs_bits_per_component is 16 and avs_component_size is 2 for them,
+//              as for 16 bit integer: new avs_is_float16 (16 bit float) and avs_is_float_sample (32 or 16 bit
+//              float) tell the sample type.
 
 // Notes.
 // Choose either method:
@@ -219,13 +223,16 @@
 // Constants
 //
 
-#ifndef __AVISYNTH_14_H__
+#ifndef __AVISYNTH_15_H__
 enum {
   AVISYNTH_INTERFACE_CLASSIC_VERSION = 6,
-  AVISYNTH_INTERFACE_VERSION = 14,
-  AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 2 // reset to zero whenever the normal interface version bumps
+  AVISYNTH_INTERFACE_VERSION = 15,
+  AVISYNTHPLUS_INTERFACE_BUGFIX_VERSION = 0 // reset to zero whenever the normal interface version bumps
 };
 #endif
+// V15: the same version for the preprocessor (#if cannot test an enum), e.g. to compile code that uses
+// newer API functions only with a header that declares them. Not defined before V15.
+#define AVSC_HEADER_INTERFACE_VERSION 15
 
 enum {
   AVS_SAMPLE_INT8  = 1 << 0,
@@ -286,6 +293,7 @@ enum {
   AVS_CS_SAMPLE_BITS_14 = 7 << AVS_CS_SHIFT_SAMPLE_BITS,
   AVS_CS_SAMPLE_BITS_16 = 1 << AVS_CS_SHIFT_SAMPLE_BITS,
   AVS_CS_SAMPLE_BITS_32 = 2 << AVS_CS_SHIFT_SAMPLE_BITS,
+  AVS_CS_SAMPLE_BITS_F16 = 3 << AVS_CS_SHIFT_SAMPLE_BITS, // 16 bit float (half), V15
 
   AVS_CS_PLANAR_MASK = AVS_CS_PLANAR | AVS_CS_INTERLEAVED | AVS_CS_YUV | AVS_CS_BGR | AVS_CS_YUVA
                        | AVS_CS_SAMPLE_BITS_MASK | AVS_CS_SUB_WIDTH_MASK | AVS_CS_SUB_HEIGHT_MASK,
@@ -424,7 +432,7 @@ enum {
   AVS_CS_YUVA440PS  = AVS_CS_GENERIC_YUVA440 | AVS_CS_SAMPLE_BITS_32, // YUVA 4:4:0 32bit samples
 
   // Planar YUV(A) 4:1:1 additional formats - 2026-08-25
-  AVS_CS_YUV411     = AVS_CS_YV411,                                   // YUV 4:1:1 10bit samples
+  AVS_CS_YUV411     = AVS_CS_YV411,                                   // YUV 4:1:1 8bit samples
   AVS_CS_YUV411P10  = AVS_CS_GENERIC_YUV411 | AVS_CS_SAMPLE_BITS_10,  // YUV 4:1:1 10bit samples
   AVS_CS_YUV411P12  = AVS_CS_GENERIC_YUV411 | AVS_CS_SAMPLE_BITS_12,  // YUV 4:1:1 12bit samples
   AVS_CS_YUV411P14  = AVS_CS_GENERIC_YUV411 | AVS_CS_SAMPLE_BITS_14,  // YUV 4:1:1 14bit samples
@@ -461,7 +469,25 @@ enum {
   AVS_CS_YA16 = AVS_CS_GENERIC_YA | AVS_CS_SAMPLE_BITS_16, // Y plus alpha 4:0:0 planar 16bit samples
   AVS_CS_YAS  = AVS_CS_GENERIC_YA | AVS_CS_SAMPLE_BITS_32, // Y plus alpha 4:0:0 planar 32bit samples, float
 
-  AVS_CS_YS  = AVS_CS_Y32 // Y   4:0:0 32bit samples, float alias
+  AVS_CS_YS  = AVS_CS_Y32, // Y   4:0:0 32bit samples, float alias
+
+  // 16 bit float (half) samples, V15. avs_bits_per_component 16, avs_component_size 2: check avs_is_float16
+  AVS_CS_YUV444PH  = AVS_CS_GENERIC_YUV444  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:4:4 16bit float samples
+  AVS_CS_YUV422PH  = AVS_CS_GENERIC_YUV422  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:2:2 16bit float samples
+  AVS_CS_YUV420PH  = AVS_CS_GENERIC_YUV420  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:2:0 16bit float samples
+  AVS_CS_YUV440PH  = AVS_CS_GENERIC_YUV440  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:4:0 16bit float samples
+  AVS_CS_YUV411PH  = AVS_CS_GENERIC_YUV411  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:1:1 16bit float samples
+  AVS_CS_YUV410PH  = AVS_CS_GENERIC_YUV410  | AVS_CS_SAMPLE_BITS_F16, // YUV 4:1:0 16bit float samples
+  AVS_CS_YH        = AVS_CS_GENERIC_Y       | AVS_CS_SAMPLE_BITS_F16, // Y   4:0:0 16bit float samples
+  AVS_CS_RGBPH     = AVS_CS_GENERIC_RGBP    | AVS_CS_SAMPLE_BITS_F16, // Planar RGB 16bit float samples
+  AVS_CS_RGBAPH    = AVS_CS_GENERIC_RGBAP   | AVS_CS_SAMPLE_BITS_F16, // Planar RGBA 16bit float samples
+  AVS_CS_YUVA444PH = AVS_CS_GENERIC_YUVA444 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:4:4 16bit float samples
+  AVS_CS_YUVA422PH = AVS_CS_GENERIC_YUVA422 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:2:2 16bit float samples
+  AVS_CS_YUVA420PH = AVS_CS_GENERIC_YUVA420 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:2:0 16bit float samples
+  AVS_CS_YUVA440PH = AVS_CS_GENERIC_YUVA440 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:4:0 16bit float samples
+  AVS_CS_YUVA411PH = AVS_CS_GENERIC_YUVA411 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:1:1 16bit float samples
+  AVS_CS_YUVA410PH = AVS_CS_GENERIC_YUVA410 | AVS_CS_SAMPLE_BITS_F16, // YUVA 4:1:0 16bit float samples
+  AVS_CS_YAH       = AVS_CS_GENERIC_YA      | AVS_CS_SAMPLE_BITS_F16  // Y plus alpha 4:0:0 16bit float samples
 };
 
 // AvsChannelMask enum: Unshifted channel mask constants like in WAVEFORMATEXTENSIBLE
@@ -1047,6 +1073,13 @@ AVSC_API(int, avs_is_410)(const AVS_VideoInfo * p);
 
 AVSC_API(int, avs_is_411)(const AVS_VideoInfo * p);
 
+// V15: sample type
+// 16 bit float (half) samples; avs_bits_per_component returns 16 for them, as for 16 bit integer
+AVSC_API(int, avs_is_float16)(const AVS_VideoInfo * p);
+
+// float samples, 32 or 16 bit
+AVSC_API(int, avs_is_float_sample)(const AVS_VideoInfo * p);
+
 // end of Avisynth+ specific
 
 /////////////////////////////////////////////////////////////////////
@@ -1187,7 +1220,10 @@ typedef struct AVS_Value AVS_Value;
 struct AVS_Value {
   short type;  // 'a'rray, 'c'lip, 'b'ool, 'i'nt, 'f'loat, 'd'ouble, 's'tring, 'v'oid, or 'l'ong, or fu'n'ction
                // for some function 'e'rror
-  short array_size;
+               // 'A': an array of more than 32767 elements (made by the core). Only the API sees it as an
+               // array: avs_val_is_array, avs_get_array_size, avs_get_array_elt, avs_val_get_type
+  short array_size; // 'A': 32767, not the size
+  // sizeof(AVS_Value): 16 on 64 bit (4 unused bytes before the union), 8 on 32 bit (no spare bytes)
   union {
     void * clip; // do not use directly, use avs_take_clip
     char boolean;
@@ -1248,6 +1284,8 @@ AVSC_INLINE int avs_is_float(AVS_Value v) { return v.type == 'd' || v.type == 'f
 // v11: new: for strict 64-bit 'long' content only
 AVSC_INLINE int avs_is_floatf_strict(AVS_Value v) { return v.type == 'f'; }
 AVSC_INLINE int avs_is_string(AVS_Value v) { return v.type == 's'; }
+// Arrays of more than 32767 elements (type 'A') are not arrays for the inline avs_is_array and avs_array_size:
+// use avs_val_is_array and avs_get_array_size
 AVSC_INLINE int avs_is_array(AVS_Value v) { return v.type == 'a'; }
 AVSC_INLINE int avs_is_error(AVS_Value v) { return v.type == 'e'; }
 // Intentionally no inline for function type, use the API

@@ -341,7 +341,7 @@ extern const AVSFunction Script_functions[] = {
 #endif
 
   { "IsFloatUvZeroBased", BUILTIN_FUNC_PREFIX, "", IsFloatUvZeroBased }, // 180516-
-  { "BuildPixelType", BUILTIN_FUNC_PREFIX, "[family]s[bits]i[chroma]i[compat]b[oldnames]b[sample_clip]c", BuildPixelType }, // 180517-
+  { "BuildPixelType", BUILTIN_FUNC_PREFIX, "[family]s[bits].[chroma]i[compat]b[oldnames]b[sample_clip]c", BuildPixelType }, // 180517-; bits: 16.0 = 16 bit float (V15)
   { "VarExist", BUILTIN_FUNC_PREFIX, "s", VarExist }, // 180606-
 
 
@@ -378,6 +378,8 @@ extern const AVSFunction Script_functions[] = {
   { "IsYA",   BUILTIN_FUNC_PREFIX, "c", IsYA },
   { "Is410",  BUILTIN_FUNC_PREFIX, "c", Is410 },
   { "Is411",  BUILTIN_FUNC_PREFIX, "c", Is411 },
+  { "IsFloat16", BUILTIN_FUNC_PREFIX, "c", IsFloat16 }, // V15
+  { "IsFloatSample", BUILTIN_FUNC_PREFIX, "c", IsFloatSample }, // V15
 
   { 0 }
 };
@@ -402,14 +404,19 @@ AVSValue ScriptFunction::Execute(AVSValue args, void* user_data, IScriptEnvironm
 {
   ScriptFunction* self = (ScriptFunction*)user_data;
   env->PushContext();
-  for (int i=0; i<args.ArraySize(); ++i)
-    env->SetVar(self->param_names[i], 
-      // Same as in ScriptFunction::Execute and AVSValue FunctionInstance::Execute
+  // args is this call's own copy: the values are moved into the parameter variables
+  if (!args.IsArray())
+    args = AVSValue(&args, 1); // (always an array from Invoke_; args[i] of a single value is the value)
+  AVSValue* argv = args.ArrayDataMutable();
+  for (int i=0; i<args.ArraySize(); ++i) {
+    // Same as in ScriptFunction::Execute and AVSValue FunctionInstance::Execute
 
-      // int/long args passed to float parameters are converted to 64 bit double.
-      // Not to 32 bit float: then arithmetic between two such parameters would be done in float.
-      (self->param_floats[i] && args[i].IsInt()) ? AVSValue((double)args[i].AsLong()) : args[i]
-    );
+    // int/long args passed to float parameters are converted to 64 bit double.
+    // Not to 32 bit float: then arithmetic between two such parameters would be done in float.
+    if (self->param_floats[i] && argv[i].IsInt())
+      argv[i] = AVSValue((double)argv[i].AsLong());
+    static_cast<InternalEnvironment*>(env)->SetVarMove(self->param_names[i], argv[i], false);
+  }
 
   AVSValue result;
   try {
@@ -1702,7 +1709,25 @@ static const std::map<int, std::string> pixel_format_table =
   {VideoInfo::CS_YA12, "YA12"},
   {VideoInfo::CS_YA14, "YA14"},
   {VideoInfo::CS_YA16, "YA16"},
-  {VideoInfo::CS_YAS,  "YAS"}
+  {VideoInfo::CS_YAS,  "YAS"},
+
+  // 16 bit float (half) samples, V15
+  {VideoInfo::CS_YUV420PH  , "YUV420PH"},
+  {VideoInfo::CS_YUV422PH  , "YUV422PH"},
+  {VideoInfo::CS_YUV444PH  , "YUV444PH"},
+  {VideoInfo::CS_YUV440PH  , "YUV440PH"},
+  {VideoInfo::CS_YUV411PH  , "YUV411PH"},
+  {VideoInfo::CS_YUV410PH  , "YUV410PH"},
+  {VideoInfo::CS_YH        , "YH"},
+  {VideoInfo::CS_RGBPH     , "RGBPH"},
+  {VideoInfo::CS_RGBAPH    , "RGBAPH"},
+  {VideoInfo::CS_YUVA420PH , "YUVA420PH"},
+  {VideoInfo::CS_YUVA422PH , "YUVA422PH"},
+  {VideoInfo::CS_YUVA444PH , "YUVA444PH"},
+  {VideoInfo::CS_YUVA440PH , "YUVA440PH"},
+  {VideoInfo::CS_YUVA411PH , "YUVA411PH"},
+  {VideoInfo::CS_YUVA410PH , "YUVA410PH"},
+  {VideoInfo::CS_YAH       , "YAH"}
 };
 
 static const std::multimap<int, std::string> pixel_format_table_ex =
@@ -1742,12 +1767,28 @@ static const std::multimap<int, std::string> pixel_format_table_ex =
   {VideoInfo::CS_YUV411PS , "YUV411PF32"},
   {VideoInfo::CS_YUVA411PS, "YUVA411PF32"},
   {VideoInfo::CS_YUV410PS , "YUV410PF32"},
-  {VideoInfo::CS_YUVA410PS, "YUVA410PF32"}
+  {VideoInfo::CS_YUVA410PS, "YUVA410PF32"},
+  // 16 bit float (half), like the F32 names above (FFmpeg style: GRAYF16, YAF16, GBRPF16)
+  {VideoInfo::CS_YUV420PH  , "YUV420PF16"},
+  {VideoInfo::CS_YUV422PH  , "YUV422PF16"},
+  {VideoInfo::CS_YUV444PH  , "YUV444PF16"},
+  {VideoInfo::CS_YUV440PH  , "YUV440PF16"},
+  {VideoInfo::CS_YUV411PH  , "YUV411PF16"},
+  {VideoInfo::CS_YUV410PH  , "YUV410PF16"},
+  {VideoInfo::CS_YH        , "YF16"},
+  {VideoInfo::CS_RGBPH     , "RGBPF16"},
+  {VideoInfo::CS_RGBAPH    , "RGBAPF16"},
+  {VideoInfo::CS_YUVA420PH , "YUVA420PF16"},
+  {VideoInfo::CS_YUVA422PH , "YUVA422PF16"},
+  {VideoInfo::CS_YUVA444PH , "YUVA444PF16"},
+  {VideoInfo::CS_YUVA440PH , "YUVA440PF16"},
+  {VideoInfo::CS_YUVA411PH , "YUVA411PF16"},
+  {VideoInfo::CS_YUVA410PH , "YUVA410PF16"},
+  {VideoInfo::CS_YAH       , "YAF16"}
 };
 
 const char *GetPixelTypeName(const int pixel_type)
 {
-  const std::string name = "";
   auto it = pixel_format_table.find(pixel_type);
   if (it == pixel_format_table.end())
     return "";
@@ -1772,6 +1813,26 @@ int GetPixelTypeFromName(const char *pixeltypename)
   return VideoInfo::CS_UNKNOWN;
 }
 
+
+int GetBitsArg(const AVSValue& bits, const char* filter_name, bool* is_float16, IScriptEnvironment* env)
+{
+  *is_float16 = false;
+  if (bits.IsInt()) // 'i' or 'l'; 32 is 32 bit float, as always
+    return (int)bits.AsLong();
+  if (!bits.IsFloat())
+    env->ThrowError("%s: 'bits' must be a number", filter_name);
+  // a float value means a float format: 16.0 (16 bit float) or 32.0 (32 bit float)
+  const double b = bits.AsFloat();
+  if (b == 16.0) {
+    *is_float16 = true;
+    return 16;
+  }
+  if (b == 32.0)
+    return 32;
+  env->ThrowError("%s: a float 'bits' value means a float format, 16.0 (16 bit float) or 32.0 (32 bit float), not %g",
+    filter_name, b);
+  return 0;
+}
 
 AVSValue PixelType (AVSValue args, void*, IScriptEnvironment*) {
   return GetPixelTypeName(VI(args[0]).pixel_type);
@@ -2695,9 +2756,9 @@ AVSValue IsFloatUvZeroBased(AVSValue args, void*, IScriptEnvironment*)
 
 AVSValue BuildPixelType(AVSValue args, void*, IScriptEnvironment* env)
 {
-  //  { "BuildPixelType", BUILTIN_FUNC_PREFIX, "[family]s[bits]i[chroma]i[compat]b[oldnames]b[sample_clip]c", BuildPixelType }, // 180517-
+  //  { "BuildPixelType", BUILTIN_FUNC_PREFIX, "[family]s[bits].[chroma]i[compat]b[oldnames]b[sample_clip]c", BuildPixelType }, // 180517-
   // family: YUV, YUVA, RGB, RGBA, Y, YA
-  // bits: 8, 10, 12, 14, 16, 32
+  // bits: 8, 10, 12, 14, 16, 32 (int); 16.0 for 16 bit float, 32.0 is the same as 32 (V15)
   // chroma: for YUV(A) 420,422,444,411,440,410. Ignored for RGB(A), Y and YA
   // compat (default false): returns packed rgb formats for 8/16 bits (RGB default: planar RGB)
   // oldnames (default false): returns YV12/YV16/YV24/YV411/YUV9 instead of
@@ -2754,11 +2815,14 @@ AVSValue BuildPixelType(AVSValue args, void*, IScriptEnvironment* env)
     env->ThrowError("BuildPixelType error: wrong 'family'.", family.c_str());
 
   int bits;
+  bool float16 = false;
   if (!args[1].Defined() && hasTemplate) {
     // no bits parameter: get it from template sample_clip
-    bits = args[5].AsClip()->GetVideoInfo().BitsPerComponent();
+    const VideoInfo& vi_t = args[5].AsClip()->GetVideoInfo();
+    bits = vi_t.BitsPerComponent();
+    float16 = vi_t.IsFloat16();
   } else {
-    bits = args[1].AsInt();
+    bits = GetBitsArg(args[1], "BuildPixelType", &float16, env);
   }
 
   if (bits != 8 && bits != 10 && bits != 12 && bits != 14 && bits != 16 && bits != 32)
@@ -2798,8 +2862,8 @@ AVSValue BuildPixelType(AVSValue args, void*, IScriptEnvironment* env)
   // e.g. return YV12 instead of YUV420P8
   const bool oldNames = args[4].AsBool(false);
 
-  if(compat && bits != 8 && bits != 16)
-    env->ThrowError("BuildPixelType error: 'compat'=true requires bits=8 or 16 for RGB(A).");
+  if(compat && ((bits != 8 && bits != 16) || float16))
+    env->ThrowError("BuildPixelType error: 'compat'=true requires bits=8 or 16 (integer) for RGB(A).");
 
   if (compat) {
     if (isRGB && bits == 8)
@@ -2839,6 +2903,8 @@ AVSValue BuildPixelType(AVSValue args, void*, IScriptEnvironment* env)
 
   if (bits == 32)
     format += (isY ? "32" : "S"); // no "YS", only "Y32", though the alias exists
+  else if (float16)
+    format += "H"; // YUV420PH, RGBPH, YH, YAH
   else
     format = format + std::to_string(bits);
 
@@ -3022,8 +3088,8 @@ AVSValue ArrayIns(AVSValue args, void* user_data, IScriptEnvironment* env)
     mode == INSERT && index_count == 1 ? orig_size + 1 :
     orig_size; // replace and recursive other cases
 
-  if (new_size > 32767) // AVSValue::array_size is a short
-    env->ThrowError("%s: the array size limit (32767) is reached", funcname);
+  if (new_size > AVSValue::ArrayMaxSize)
+    env->ThrowError("%s: the array size limit (%d) is reached", funcname, AVSValue::ArrayMaxSize);
 
   std::vector<AVSValue> new_val(new_size);
 
@@ -3037,9 +3103,12 @@ AVSValue ArrayIns(AVSValue args, void* user_data, IScriptEnvironment* env)
       env->ThrowError("%s: index %d out of range (array size is %d)", funcname, action_pos, orig_size);
   }
 
-  // copy before insertion/replace point
+  // args is this call's own copy: the elements are moved into the new array, not copied
+  AVSValue* src = args.ArrayDataMutable()[0].ArrayDataMutable();
+
+  // before insertion/replace point
   for (int i = 0; i < action_pos; i++)
-    new_val[i] = args[0][i]; // avs+: automatic deep copy
+    new_val[i] = std::move(src[i]);
 
   if (
     ((mode == REPLACE || mode == INSERT || mode == DEL) && index_count > 1) ||
@@ -3049,38 +3118,40 @@ AVSValue ArrayIns(AVSValue args, void* user_data, IScriptEnvironment* env)
     if (current_index < 0 || current_index >= orig_size)
       env->ThrowError("%s: index %d out of range (array size is %d)", funcname, current_index, orig_size);
     // for multi-level array recursion is needed because there is no exact reference to an inner element
+    // the inner array: APPEND has moved it to new_val already, the others not yet (action_pos == current_index)
+    AVSValue& inner = mode == APPEND ? new_val[current_index] : src[current_index];
     if (mode == DEL) {
-      AVSValue params[2] = { args[0][current_index], index_count <= 1 ? AVSValue(nullptr, 0) : AVSValue(&indexes[1], index_count - 1) };
+      AVSValue params[2] = { std::move(inner), index_count <= 1 ? AVSValue(nullptr, 0) : AVSValue(&indexes[1], index_count - 1) };
       new_val[current_index] = env->Invoke(funcname, AVSValue(params, 2)); // recursively
     }
     else {
-      AVSValue params[3] = { args[0][current_index], args[1], index_count <= 1 ? AVSValue(nullptr, 0) : AVSValue(&indexes[1], index_count - 1) };
+      AVSValue params[3] = { std::move(inner), args[1], index_count <= 1 ? AVSValue(nullptr, 0) : AVSValue(&indexes[1], index_count - 1) };
       new_val[current_index] = env->Invoke(funcname, AVSValue(params, 3)); // recursively
     }
     mode = REPLACE;
   }
   else if (mode != DEL) {
-    new_val[action_pos] = args[1];
+    new_val[action_pos] = std::move(args.ArrayDataMutable()[1]); // the new element: ours as well
   }
 
-  // copy from after insertion/replace/delete point
+  // after insertion/replace/delete point
   if (mode == DEL) {
     for (int i = action_pos + 1; i < orig_size; i++)
-      new_val[i - 1] = args[0][i]; // avs+: automatic deep copy
+      new_val[i - 1] = std::move(src[i]);
   }
   else if (mode == REPLACE) {
     for (int i = action_pos+1; i < orig_size; i++)
-      new_val[i] = args[0][i]; // avs+: automatic deep copy
+      new_val[i] = std::move(src[i]);
   }
   else {
     for (int i = action_pos; i < orig_size; i++)
-      new_val[i + 1] = args[0][i]; // avs+: automatic deep copy
+      new_val[i + 1] = std::move(src[i]);
   }
 
   if(new_size == 0)
     return AVSValue(nullptr, 0); // zero array
 
-  return AVSValue(new_val.data(), new_size);
+  return AVSValue::ArrayFromMoved(new_val.data(), new_size);
 }
 
 AVSValue ArraySetByKey(AVSValue args, void* user_data, IScriptEnvironment* env)
@@ -3149,8 +3220,8 @@ AVSValue ArraySetByKey(AVSValue args, void* user_data, IScriptEnvironment* env)
   // Have to copy the original array even when replacing an existing value,
   // we cannot modify the original array in place.
   const int new_size = (found >= 0) ? size : size + 1;
-  if (new_size > 32767) // AVSValue::array_size is a short
-    env->ThrowError("%s: the array size limit (32767) is reached", funcname);
+  if (new_size > AVSValue::ArrayMaxSize)
+    env->ThrowError("%s: the array size limit (%d) is reached", funcname, AVSValue::ArrayMaxSize);
   std::vector<AVSValue> new_val(new_size);
   for (int i = 0; i < size; i++)
     new_val[i] = args[0][i]; // avs+: automatic deep copy
@@ -3279,3 +3350,5 @@ AVSValue Is440(AVSValue args, void*, IScriptEnvironment*) {  return VI(args[0]).
 AVSValue IsYA(AVSValue args, void*, IScriptEnvironment*)  {  return VI(args[0]).IsYA(); }
 AVSValue Is410(AVSValue args, void*, IScriptEnvironment*) {  return VI(args[0]).Is410(); }
 AVSValue Is411(AVSValue args, void*, IScriptEnvironment*) {  return VI(args[0]).Is411(); }
+AVSValue IsFloat16(AVSValue args, void*, IScriptEnvironment*) { return VI(args[0]).IsFloat16(); }
+AVSValue IsFloatSample(AVSValue args, void*, IScriptEnvironment*) { return VI(args[0]).IsFloatSample(); }

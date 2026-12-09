@@ -8,7 +8,8 @@
 // long and double converted in place to 32 bit int and float. deep: array elements as well (pre-V11 C)
 void ArgsTo32bit(AVSValue& args, bool deep);
 // The same for a single value (e.g. avs_invoke results)
-void ValueTo32bit(AVSValue& v, bool deep);
+// Both throw AvisynthError for an array of more than 32767 elements, which these plugins cannot read.
+void ValueToCompat32bitNoLargeArrays(AVSValue& v, bool deep);
 
 class FilterConstructor
 {
@@ -18,7 +19,7 @@ private:
   IScriptEnvironment_AvsPreV11C* const EnvPreV11C;
   const Function* const Func;
   const std::vector<AVSValue> ArgStorage;
-  const std::vector<AVSValue> CtorArgs;
+  mutable std::vector<AVSValue> CtorArgs; // const, except for InstantiateFilter(true)
   // The call was written in a UTF-8 script: set again for every instance (MT_MULTI_INSTANCE copies are
   // made later), so a constructor that parses or stores script text sees it (GetScriptUtf8).
   const bool ScriptUtf8;
@@ -29,7 +30,8 @@ public:
     IScriptEnvironment_AvsPreV11C* envPreV11C,
     const Function *func, std::vector<AVSValue>* argStorage, std::vector<AVSValue>* ctorArgs,
     bool scriptUtf8);
-  AVSValue InstantiateFilter() const;
+  // last_use: this constructor is not called again (script functions), CtorArgs are moved, not copied
+  AVSValue InstantiateFilter(bool last_use = false) const;
 
   const char* GetFilterName() const
   {

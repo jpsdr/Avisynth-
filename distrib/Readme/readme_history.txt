@@ -9,14 +9,110 @@ For online documentation check https://avisynthplus.readthedocs.io/en/latest/
 Actual:
 https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/changelist377.html
 
-20261205 3.7.6.r5111 (pre 3.7.7)
+20261209 3.7.6.r5164 (pre 3.7.7)
 --------------------------------
-All changes since r5092, in short (details: "3.7.7 development" below):
+All changes since r5111, in short (details: "3.7.7 development" below):
+- avisynth.h: the Avisynth Neo interface (INeoEnv, PNeoEnv, about 220 lines) moved into the core,
+  avs_core/core/NeoEnvironment.h (like CompatEnvironment.h): it was never a stable plugin API, and only the
+  unofficial CUDA plugins use it. avisynth.h keeps the INeoEnv forward declaration and the GetNeoEnv slot of
+  AVS_Linkage, so built plugins work as before; a plugin source using PNeoEnv needs a copy of that header.
+- Arrays passed to functions are no longer copied over and over: to a script function 13 whole-array copies per
+  call, now 1 (the variable read); to a built-in or plugin function 9, now 2; b = a 5, now 1. Per call at
+  10 / 100 / 1000 elements: f(a) 5.9 / 18 / 119 us -> 4.9 / 4.9 / 15 us, IsArray(a) 4.5 / 14 / 76 us ->
+  3.5 / 4.9 / 21 us. A core-only AVSValue move, no interface change: plugins receive the same arguments.
+- Arrays can have more than 32767 elements per level (up to 2147483646, memory permitting; before: an error
+  since r5024, a crash before that). Plugins see such arrays through the API: C++ plugins (IsArray, ArraySize,
+  operator[] through AVS_Linkage) without a rebuild, C plugins with avs_val_is_array, avs_get_array_size,
+  avs_get_array_elt (V11). Reading the AVS_Value fields directly (inline avs_is_array, avs_array_size) shows
+  no array. AviSynth 2.5 and pre-V11 C plugins get an error when such an array is passed to them.
+- Interface version 15: 16 bit float (half) pixel formats in the API, the first step of Float16 support: the
+  constants (CS_YUV420PH..., C: AVS_CS_YUV420PH...), VideoInfo::IsFloat16 / IsFloatSample (C: avs_is_float16,
+  avs_is_float_sample), frames of these formats can be created. Script names YUV420PH ... RGBPH, YH, YAH with
+  FFmpeg-style aliases YUV420PF16 ... RGBPF16, YF16, YAF16 (like the F32 ones).
+- 16 bit float, step 2 (scripts): BuildPixelType(bits=16.0) gives "YUV420PH" etc., new IsFloat16(clip) and
+  IsFloatSample(clip), BlankClip makes 16 bit float clips with the right values, Info shows "16 (float)".
+  (Step 4: every built-in filter takes 16 bit float, see below.)
+- 16 bit float, step 3 (conversions): ConvertBits(16.0) to 16 bit float, and from 16 bit float to any bit depth;
+  ConvertToYUVxxx / ConvertToY / ConvertToPlanarRGB(A) take 16 bit float sources and bits=16.0; ColorBars makes
+  16 bit float. All of them give the 32 bit float result, rounded once to 16 bit float. x86 (F16C) and ARM64
+  (NEON) code, both bit-identical to the C code.
+- ConvertBits, 32 bit float range change (fulls != fulld, 32 or 16 bit float): AVX2 and AVX-512 code with FMA.
+  Up to 1 ULP different from the C/SSE2 code (one rounding instead of two). Whole 32 bit float frames: the same
+  speed (memory bound); it serves the 16 bit float rows, which stay in the cache.
+- ConvertBits, 16 bit float range change (half -> half, half <-> 32 bit float with fulls != fulld): one fused pass
+  on AVX2 and AVX-512 CPUs (load, widen, FMA, narrow, store), no row buffer. The same output; 0-10% quicker.
+- 16 bit float, step 4: every built-in filter takes 16 bit float clips. Those without 16 bit float code (Resize,
+  Merge, Levels, Overlay, Layer, Subtitle, Expr...) get their input as 32 bit float and their 32 bit float result
+  back as 16 bit float: the same as the filter's 32 bit float result rounded once. Filters that only move pixels
+  (Crop, Trim, Stack..., Turn) keep 16 bit float. Plugins get the clip as it is.
+- 16 bit float, step 5: Expr loads and stores 16 bit float itself (format="YUV420PH" too), in the x86 JIT
+  (with F16C), the ARM64 NEON JIT and in C. 4K 4:2:0: 4-5 ms per frame in the x86 JIT, quicker than 32 bit float
+  (7-8 ms); RPi 5 NEON 9 ms (32 bit float 12 ms).
+- 16 bit float, step 6: the plane filters (ExtractX, UToY/VToY, UToY8/VToY8, PlaneToY, YToUV, CombinePlanes, SwapUV)
+  take 16 bit float themselves: no float32 conversion around them.
+- 16 bit float, step 7: ShowRed/Green/Blue/Alpha, ShowY/U/V take 16 bit float themselves; pixel_type="yuv420",
+  "y", "rgbp" give the 16 bit float format (YUV420PH, YH, RGBPH) from a 16 bit float source.
+- 16 bit float, step 8: Overlay handles 16 bit float itself: it computes in 32 bit float and rounds the result to
+  16 bit float once (output="YUV420PH" too).
+- 16 bit float, step 9: Version makes its 16 bit float clip itself (pixel_type="YH", or from clip=): the 32 bit
+  float text, rounded once, as ColorBars.
+- 16 bit float, step 10: the resizers (PointResize ... UserDefined2Resize) handle 16 bit float themselves: the
+  32 bit float result rounded once, as before, but 1.5-6x quicker (4K, one thread); a vertical-only resize is
+  quicker than in 32 bit float.
+- 16 bit float, step 11: Merge, MergeChroma, MergeLuma handle 16 bit float themselves (the 32 bit float result
+  rounded once, as before). MergeLuma refuses a 16 bit float and a 16 bit integer clip together.
+- 16 bit float, step 12: Levels, Limiter, RGBAdjust handle 16 bit float themselves by a table per plane (16 bit
+  float has 65536 values), made by their own 32 bit float code: the same result as before. 4K, one thread:
+  Levels with gamma 7 -> 118 fps (x86) and 4 -> 55 fps (RPi 5), RGBAdjust 5-8 -> 58-68 fps, Limiter 46 -> 127 fps.
+  dither=true, Limiter show=, RGBAdjust analyze= / conditional= compute in 32 bit float as before.
+- RGBAdjust, 32 bit float: a channel with gamma 1 (the default) skips pow (pow(x, 1) is x: the same output).
+  4K RGBP, one thread, RGBAdjust(1.2, 0.9, 1.1): 10 -> 43 fps (x86), 1.8 -> 20 fps (RPi 5).
+- 16 bit float, step 13: ColorYUV, Invert, Greyscale (YUV) handle 16 bit float themselves by the same per plane
+  tables: the same result as before. 4K, one thread: ColorYUV with gamma 30 -> 135 fps (x86), 8 -> 55 fps (RPi 5).
+  ColorYUV analyze= / autowhite= / autogain= / conditional= / showyuv=, Greyscale on RGB: as before.
+- 16 bit float, step 14: the runtime functions (AverageLuma, *Difference, *PlaneMax..., PlaneMinMaxStats) read
+  16 bit float themselves: same results, 1.3-2.4x quicker in ScriptClip.
+- 16 bit float, step 15: Layer computes only the overlay's window (2-2.5x quicker), ResetMask, MergeRGB/MergeARGB
+  handle 16 bit float themselves (the same result as before). Fix: Layer crash at an odd x/y on subsampled YUV.
+- 16 bit float, step 16: Text, Subtitle, ShowFrameNumber/SMPTE/Time, propShow draw on 16 bit float directly (the
+  same result, 4-7x quicker); Info shows the 16 bit float format; ShowCRC32 checksums the 16 bit float bytes.
+- 16 bit float, step 17: AddAlphaPlane handles 16 bit float itself (the same result as before).
+- 16 bit float, step 18: Bob handles 16 bit float itself (its resizers load and store 16 bit float).
+- 16 bit float, step 19: AddBorders, LetterBox handle 16 bit float themselves (the same result as before).
+- 16 bit float, step 20: Tweak, MaskHS handle 16 bit float themselves (the same result as before). 4K, one
+  thread: Tweak 38 -> 52 fps (as fast as 32 bit float).
+- 16 bit float, step 21: Blur, Sharpen, TemporalSoften handle 16 bit float themselves (the same result as before).
+  4K, one thread: Blur 36 -> 125 fps (32 bit float: 46), Sharpen 29 -> 104 fps.
+- Fix: FlipVertical, FlipHorizontal on YA clips left the alpha plane uncopied (existed since 3.7.6).
+- 16 bit float, step 22: ConvertFPS handles 16 bit float itself (the same result as before), 4K 4:2:0 blend
+  11.9 -> 3.4 ms per frame; ConvertBackToYUY2 off the wrap (it calls ConvertToYUY2).
+- 16 bit float, step 23: Mask, ColorKeyMask, Subtract handle 16 bit float themselves (the same result as before).
+- Fix: ColorKeyMask, 32 bit float: everything darker than the key color was keyed (existed since r2487).
+- 16 bit float, step 24: Dissolve, FadeIn/Out/IO (all variants) handle 16 bit float themselves (the same result
+  as before). 4K 4:2:0: Dissolve 11.2 -> 5.0 ms per frame, FadeOut 7.1 -> 3.5 ms.
+- 16 bit float, step 25: ReduceBy2 (all 3), MultiOverlay, SkewRows handle 16 bit float themselves. 4K 4:2:0:
+  ReduceBy2 5.5 -> 2.6 ms per frame.
+- Fix: MultiOverlay on YA clips stopped with an error (existed since 3.7.4).
+- 16 bit float, step 26: GeneralConvolution handles 16 bit float itself (the same result as before). 4K 4:2:0,
+  luma: 3x3 13.7 -> 10.0 ms per frame, 5x5 22.9 -> 19.2 ms.
+- 16 bit float, step 27: Histogram handles 16 bit float itself (the same result as before), the last built-in
+  filter on the float32 wrap. 4K 4:2:0: classic 11.1 -> 8.4 ms per frame, luma 5.9 -> 2.3 ms.
+- 16 bit float, step 28: VfW export checked (as 32 bit float: 16 bit integer YUV, RGB64 with
+  OPT_Enable_PlanarToPackedRGB). ImageWriter and the VirtualDub filter proxy refuse 16 bit float.
+- Fix: VirtualDub filter proxy, 32 bit float input: the error said "colorspaces are supported" (existed since 3.4.0).
+- C API loader examples: the clip line shows the sample type (16 bit float has 16 bits per component too).
+- Blur, Sharpen, planar formats: both passes in one filter on strips of rows (the same output). 4K, one thread:
+  2-2.5x quicker (4:2:0 8 bit 186 -> 450 fps, 16 bit 87 -> 178, 32 bit float 47 -> 108).
+- Blur, Sharpen, planar: AVX2 32 bit float, AVX-512 8-32 bit (float: FMA, 1 ulp). 4K 4:2:0, one thread, AVX2 / AVX-512:
+  32 bit float 108 -> 133 / 150 fps, 16 bit float 125 -> 160 / 185, 16 bit 178 -> 183 / 205.
 - AvsPmod (Fast Clip, gispos, doom9 p=2053182): a clip made on one host thread while another host thread was inside
   a frame request got no frame caches: the refresh did not return for minutes and playback stayed slow. The
   per-call state is kept per OS thread now (existed since 3.6.0).
 - Frame cache: a branch used for a few seconds keeps its source frames while another branch runs alone for minutes
   (ScriptClip switching TDecimate / ChangeFPS, doom9 p=2053179): clip2 after 60 s of clip1 18-20 -> 4.5 ms per frame.
+- Frame cache at the SetMemoryMax limit (gispos, AvsPmod 800-frame play loop on QTGMC + 1080p resize): the loop no
+  longer freezes (3rd round 470 ms per frame at 6.4 GB with a 4 GB limit), it is cached where it fits: 2.9 ms per
+  frame at 2.5 GB, with SetMemoryMax(1024) 3.3 ms at 680 MB (existed since 3.4.0).
 - Arrays: indexed assignment a[i] = v, a[i, j] = v, d["key"] = v, a[] = v (append), global g[i] = v; reads and the
   ArraySet family no longer copy the whole array. Per operation, before -> now, 10 / 100 / 1000 elements:
   read 5.4 / 14 / 95 us -> 0.2 us, set 6 / 20 / 157 us -> 0.2 us, append 5 / 13 / 80 us -> 0.2 / 0.6 / 3.5 us.
@@ -28,6 +124,8 @@ All changes since r5092, in short (details: "3.7.7 development" below):
   TimeStretch with 17-32 audio channels crashed (SoundTouch 2.4.1, since 3.7.4); WriteFileEnd ignored "local";
   AddAutoloadDir kept a folder twice; macOS/Linux hosts built with libc++ can catch AvisynthError and NotFound
   again (missed since r5024 exports only the C API).
+- Fixes: BlankClip, AddBorders, LetterBox, YUVA 10-16 bit: the alpha of color is full range (255 -> 1023 / 65535;
+  an opaque color was not quite opaque); SkewRows above 8 bit: the padding is mid grey, not byte 128 (since 2016).
 - Windows installers: each x86/x64 installer has a _no_vcredist twin without the VC++ redistributable (install it
   yourself; links in the release notes). ImageSeq's DevIL chain: xz 5.8.5, libdeflate 1.27 (XP: 1.25).
 
@@ -194,10 +292,10 @@ Additions, changes:
     the original call runs (same result and error messages as before). Add, insert and delete reallocate one
     level and move its elements instead of copying them.
   - ArraySize(a) and ArraySort(a) of a variable (also a.ArraySize()) read the stored array: ArraySize copies
-    nothing, ArraySort only its result. Passing an array to a function copied it about five times (the variable
-    read, the argument list, Invoke), so even ArraySize was O(n): while (i < ArraySize(a)) over 10000 elements
-    spent about 7 s in ArraySize alone. a = ArraySort(a) (also global g = ArraySort(g)) sorts the stored array in
-    place: the elements are moved to their places, nothing is copied. The order is the one of ArraySort (same
+    nothing, ArraySort only its result. Passing an array to a built-in function copied it 9 times (the variable
+    read, the argument list, Invoke, see "Function calls" below), so even ArraySize was O(n):
+    while (i < ArraySize(a)) over 10000 elements spent about 7 s in ArraySize alone.
+    a = ArraySort(a) (also global g = ArraySort(g)) sorts the stored array in place: the elements are moved to their places, nothing is copied. The order is the one of ArraySort (same
     code, ArraySortOrder); mixed types, a non-array or a non-variable run the original call (same messages).
   The stored array has no other owner (every copy is a deep copy), so the in-place change is visible only through
   the variable; global variables are changed under the variable table lock (ScriptClip under Prefetch).
@@ -217,6 +315,57 @@ Additions, changes:
     a = ArraySet(a, v, i, j, k), 100x10x10 elements: 2.7 ms -> 0.4 us
   So a loop over 1000 elements reading and setting each one took about 0.25 s before, now 0.4 ms. What remains of
   ArraySort is the sort itself.
+  Function calls (r5112): passing an array to a function copied it many times. Whole-array copies per call, counted
+  in a core with a copy counter: b = a 5; a built-in function, e.g. IsArray(a), 9; b = ArrayAdd(a, v) 18; a script
+  function f(a) 13; b = f(a) when f returns its parameter 24; f(a, a) 27; a script function calling another
+  one with it 26. Where they came from: the variable table stored a value with up to three copies (a pair, the map
+  node, then an assignment once more); every temporary was copied, AVSValue had no move; Invoke copied the
+  arguments into the flattened list, into the matched list, and once more into a temporary that was thrown away
+  (shrink_to_fit of a copy); the filter constructor copied them for the call, and the call copied them again into
+  the by-value args parameter; a script function stored its parameters with SetVar (copy + the three above).
+  Now AVSValue has a move constructor and move assignment in the core-only part of avisynth.h (BUILDING_AVSCORE,
+  no layout or interface change; plugins and the C API copy through AVS_Linkage as before), and the core moves:
+  - the result of an expression into a variable (assignments, script function parameters),
+  - the arguments of a script call through Invoke (given back when no function matches, or copied back when a
+    retry with the implicit last can still follow, as for Animate),
+  - a script function's arguments into its parameters (its constructor is called once),
+  - the arguments into the by-value args parameter of the function, the result out of it, and a return value
+    out of the return statement,
+  - the elements of ArrayAdd, ArrayIns, ArraySet and ArrayDel into their result (b = ArrayAdd(a, v)).
+  Copies now: b = a 1, a script function f(a) 1, b = f(a) returning its parameter 2 (return x reads x), a
+  built-in or plugin function 2 (the filter keeps its arguments: MT_MULTI_INSTANCE may create it again), f(a, a) 2.
+  Functions, plugins included, receive the same values, arrays assembled from comma lists (c+, i*, .*) as well;
+  the caller's array stays unchanged. Clip arguments get fewer AddRef/Release round trips the same way.
+  Per call, before -> now (x64 MSVC):
+                                       n = 10           n = 100          n = 1000
+    b = a                              0.52 -> 0.18 us   3.5 -> 0.9 us     32 -> 9 us
+    IsArray(a)                          4.5 -> 3.5 us     14 -> 4.9 us     76 -> 21 us
+    f(a), function f(val x) {return 0}  5.9 -> 4.9 us     18 -> 4.9 us    119 -> 15 us
+    b = f(a), f returns its parameter   7.5 -> 4.9 us     31 -> 5.8 us    198 -> 23 us
+    b = ArrayAdd(a, 1)                  6.6 -> 4.4 us     22 -> 7.9 us    161 -> 38 us
+  A call itself costs about 5 us: with 10 elements an array argument makes a call 15-35% quicker, from about
+  100 elements on its cost no longer grows with the array size.
+  Arrays of more than 32767 elements (r5114): an array level can have up to 2147483646 elements (memory
+  permitting: 16 bytes per element on 64 bit, 8 bytes on 32 bit, where long and double are stored behind a
+  pointer); the "array size limit (32767) is reached" errors of a[] = v, ArrayAdd,
+  ArrayIns and ArraySet are gone. The size member of AVSValue / AVS_Value is a 16 bit short, and the layout
+  cannot change (plugins hold values by value; 32 bit builds have no spare bytes), so:
+  - up to 32767 elements nothing changes: type 'a', array_size is the size;
+  - more: type 'A', array_size 32767, the size is an int in a header element in front of the elements, in
+    storage the core allocated. Only 'A' values are read there, and only the core makes them: an array a C
+    plugin builds in its own memory (avs_new_value_array) is never read outside its buffer.
+  The interface reports 'A' as an array: IsArray, ArraySize, GetType (VALUE_TYPE_ARRAY), operator[] and copying
+  in C++ (through AVS_Linkage, so C++ plugins handle large arrays without a rebuild); avs_val_is_array,
+  avs_get_array_size, avs_get_array_elt, avs_val_get_type in C (V11). Code that reads the fields directly (the
+  inline avs_is_array and avs_array_size, a cast of the C++ object) sees no array. A plugin that works with
+  arrays uses the API functions. avs_get_array_elt (API) tested the type field itself, it sees 'A' now.
+  Plugins built for an older interface (AviSynth 2.5, C before V11) read arrays only through the fields: an
+  array of more than 32767 elements passed to them is an error ("An array of more than 32767 elements cannot
+  be passed to a plugin built for an older interface"), as an argument, an Invoke result or a GetVar value,
+  where the core already narrows long and double for them. Invoke25 uses the same conversion now, and the C
+  avs_get_var_try catches the error (before: no try, an error from the core went through the C boundary).
+  Before 3.7.4 (V11) the C interface had no deep copied arrays at all: avs_copy_value copied the struct only,
+  avs_release_value did not free arrays, and there were no API getters.
 - UTF-8 scripts with BOM: a script file or text that starts with a UTF-8 BOM (EF BB BF) is a UTF-8 script.
   Before, Import refused it on Windows ("UTF-8 source files with BOM are not supported, re-save script with ANSI
   or UTF8 w/o BOM encoding!"); on Linux/macOS, and in Eval on every OS, the BOM was a syntax error (non-ASCII byte
@@ -494,6 +643,335 @@ Build environment:
   BOM, so a host can check before it puts a BOM in front of the text it passes to Eval (older versions refuse it):
   AEP_INTERFACE_VERSION > 14, or 14 with AEP_INTERFACE_BUGFIX >= 2. C API loader: new has_at_least_v14_2.
   See https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/FilterSDK/FilterSDK.html#what-s-new-in-the-api-v14
+- Interface version 15 (AVISYNTH_INTERFACE_VERSION = 15, bugfix version 0): 16 bit float (half precision)
+  samples, the first step of Float16 support.
+  - pixel_type sample bits code 3 (was reserved): CS_Sample_Bits_F16. Formats CS_YUV444PH, CS_YUV422PH,
+    CS_YUV420PH, CS_YUV440PH, CS_YUV411PH, CS_YUV410PH, CS_YH, CS_RGBPH, CS_RGBAPH, CS_YUVA444PH ... CS_YUVA410PH,
+    CS_YAH; no packed RGB. C API: AVS_CS_SAMPLE_BITS_F16, AVS_CS_xxxPH, AVS_CS_YH, AVS_CS_YAH.
+  - BitsPerComponent() is 16 and ComponentSize() is 2 for them, as for 16 bit integer, so neither tells the
+    sample type: new VideoInfo::IsFloat16 (16 bit float) and VideoInfo::IsFloatSample (32 or 16 bit float), two
+    new AVS_Linkage entries. Built with an older header or run on an older core: IsFloat16 false,
+    IsFloatSample = BitsPerComponent() == 32. C API: avs_is_float16, avs_is_float_sample.
+  - NumComponents, BitsPerPixel, RowSize, BMPSize as for the 16 bit integer twin; NewVideoFrame accepts the
+    new formats.
+  - avisynth_c.h: AVSC_HEADER_INTERFACE_VERSION, the header's interface version as a preprocessor macro (the
+    AVISYNTH_INTERFACE_VERSION enum cannot be tested with #if). C API loader: has_at_least_v15, the two new
+    functions with an avisynth_c.h from V15 on (it still compiles with a V14 header), fallbacks on older
+    cores: avs_is_float16 false, avs_is_float_sample true for 32 bit float.
+  - Older plugins see such a clip as 16 bit (BitsPerComponent 16, ComponentSize 2): one that decides by these
+    alone would process it as 16 bit integer (wrong output, no crash: same frame sizes). One that compares
+    pixel_type with a list rejects it.
+  - Script names (PixelType, ColorSpaceNameToPixelType, pixel_type parameters): YUV444PH, YUV422PH, YUV420PH,
+    YUV440PH, YUV411PH, YUV410PH, YH, RGBPH, RGBAPH, YUVA444PH ... YUVA410PH, YAH (VapourSynth style: H half,
+    S single); aliases like the existing F32 ones (FFmpeg style: GRAYF16, YAF16, GBRPF16): YUV444PF16 ...
+    YUVA410PF16, RGBPF16, RGBAPF16, YF16, YAF16. PixelType returns the H name.
+  - (Conversions: step 3; filters: step 4.)
+- 16 bit float, step 2: scripts.
+  - BuildPixelType: the bits parameter takes a float value for a float format: bits=16.0 (or float(16)) is 16 bit
+    float, giving "YUV420PH", "YUVA410PH", "RGBPH", "RGBAPH", "YH", "YAH"; bits=32.0 is the same as 32; bits=16
+    (int) stays 16 bit integer; other float values are an error. Before, a float bits value was an error, so no
+    script changes meaning. A 16 bit float sample_clip gives the H name. compat=true with 16.0: error.
+    The same rule will be used by the other bits parameters (ConvertBits, ConvertToXXX).
+  - New script functions IsFloat16(clip) (16 bit float samples) and IsFloatSample(clip) (32 or 16 bit float).
+  - BlankClip: 16 bit float clips get the same colors as 32 bit float ones, rounded to 16 bit float (round half to
+    even): color and color_yuv (limited range Y, chroma 128 = 0.0, as for float), and colors=[...] as-is. Out of
+    half range values give infinity. Before, the color shift used "bits != 32" as the integer test, which would
+    have taken 16 bit float as 16 bit integer.
+  - Info: "BitsPerComponent: 16 (float)" for 16 bit float. (The text itself is not drawn right on 16 bit float yet.)
+  - Temporary errors, removed when the filter can write 16 bit float: ColorBars, ColorBarsHD, ColorBarsUHD and
+    Version with a 16 bit float pixel_type, Expr format="...PH", ShowRed/Green/Blue/Alpha/Y/U/V pixel_type, Overlay
+    output="...PH".
+  - avs_core/core/float16.h: scalar 16 bit float <-> float conversion (round half to even). Checked bit by bit
+    against x86 F16C for all 65536 16 bit floats and all 2^32 float bit patterns, NaNs included.
+- 16 bit float, step 3: conversions.
+  - Rows of 16 bit float <-> 32 bit float (convert/convert_float16.*): C, x86 AVX2 + F16C (vcvtph2ps/vcvtps2ph,
+    dispatched on AVX2 and F16C; F16C by a function attribute for GCC/Clang), x86 AVX-512 (zmm, dispatched
+    on the AVX-512 base group), AArch64 NEON (fcvtl/fcvtn).
+    All bit-identical to the C code for all 65536 16 bit floats and all 2^32 float bit patterns: x86 checked on
+    an F16C CPU, NEON under qemu and on a Raspberry Pi 5. The SIMD rows work on padded rows (16 samples per step,
+    as most converters). Speed on the Pi 5: about 4.8 Gsamples/s on a row in L1, 1.6-2.0 on a 4K plane (memory
+    bound); 2x8 and 4x8 unrolled loops were not faster.
+  - ConvertBits: bits takes a float value as BuildPixelType does: 16.0 is 16 bit float, 32.0 the same as 32.
+    16 bit float follows the 32 bit float rules (value range, limited range, fulls/fulld). A 16 bit float source
+    is widened to 32 bit float (exact) row by row, then the 32 bit float code runs (range change, rounding
+    and clamping to integers): the result equals the one from the same clip in 32 bit float. A 16 bit float
+    target gets the 32 bit float result rounded once. Dither from 16 bit float goes through a 16 bit integer
+    step, as from 32 bit float; dither into 16 bit float is an error. Planar only. ConvertBits() keeps 16 bit
+    float; ConvertTo8bit/ConvertTo16bit/ConvertToFloat take 16 bit float sources.
+  - ConvertToYUV420/422/444/411/440/410, ConvertToYUVAxxx, ConvertToY, ConvertToYA, ConvertToPlanarRGB(A): bits=16.0
+    for a 16 bit float output, bits=32.0 accepted. A 16 bit float source is converted as 32 bit float and, without
+    bits, the output is 16 bit float again. ConvertToRGB24/32/48/64, ConvertToYUY2 and the YV12/YV16/YV24/YV411/Y8
+    names take 16 bit float sources. ConvertToRGB (adaptive packed RGB) needs bits for a 16 bit float source, as
+    for 32 bit float.
+  - ColorBars, ColorBarsHD, ColorBarsUHD: 16 bit float pixel_type (the 32 bit float bars rounded); the temporary
+    error of step 2 is gone.
+  - VfW export: 16 bit float YUV 4:2:0/4:2:2/4:4:4 (and YUVA 4:4:4) are mapped to 16 bit integer as 32 bit float
+    is; 4:1:1/4:1:0/4:4:0 to 8 bit as the other bit depths; planar RGB(A) to RGB64 when that option is on.
+  - The float row buffer of the 16 bit float paths is one row: strips of 1 row up to the whole plane measured the
+    same (helper/float16/strip_bench.cpp).
+- ConvertBits: 32 bit float to 32 bit float with a range change (fulls != fulld) has AVX2 and AVX-512 code
+  (convert_float_to_float_avx2, convert_bits_avx512b.cpp), dispatched on AVX2 / the AVX-512 base group.
+  (x - src_offset) * mul + dst_offset with FMA, decided 2026-12-06: up to 1 ULP different from the C/SSE2 code,
+  which rounds the product first (as the AVX2 integer to float conversion already did). AVX2 and AVX-512 give the
+  same bits. Speed, 4K, one thread, i7-11700 (helper/float16/f2f_bench.cpp): whole 32 bit float frames 7 ms
+  (4:2:0) / 14.5 ms (4:4:4) for C, AVX2 and AVX-512 alike: memory bound, the SSE2 C code was enough there. It
+  pays inside the 16 bit float paths, where the rows stay in the cache. ARM64: the C code is NEON-vectorized by
+  GCC at -O3 (fused fmla), no separate NEON code.
+- ConvertBits, 16 bit float range change: fused one-pass functions for half -> half, half -> 32 bit float and
+  32 bit float -> half with fulls != fulld (convert_float16.h: convert_range_h2h/h2f/f2h, AVX2 + F16C and
+  AVX-512; one loop template with loader / storer classes for the sample types). They load, widen exactly, apply
+  (x - src_offset) * mul + dst_offset with FMA and narrow once: the same bits as the row buffer path with the
+  AVX2/AVX-512 float range function, which stays for CPUs without them (C) and for half <-> integer.
+  Speed, 4K, one thread, i7-11700 (helper/float16/f2f_bench.cpp): 4:2:0 half -> half 4.4 ms (row buffer
+  4.1-4.9), 4:4:4 8.2-9.2 ms (9.7-10.4): memory bound, 0-10% gain.
+- 16 bit float, step 4: the built-in filters, by a central float32 wrap (core/float16_wrap.*).
+  - When a built-in function gets a 16 bit float clip and has no 16 bit float code, the core converts its 16 bit
+    float clip arguments to 32 bit float (exact, ConvertBits(32)), calls it, and converts a 32 bit float clip
+    result to 16 bit float (ConvertBits(16.0)). The result is the function's 32 bit float result rounded once,
+    the same a native 16 bit float version computing in float gives. In a chain every filter rounds its result.
+  - One place for all: FilterConstructor::InstantiateFilter and the runtime branch of Invoke_ (calls from
+    GetFrame, e.g. inside ScriptClip). No filter can be left out by mistake: a new built-in filter is wrapped.
+  - Not wrapped: functions with 16 bit float code (ConvertBits, ConvertToXXX, BlankClip, ColorBars), filters that
+    only move pixels (Crop, Flip, Turn, Trim, Splice, Select..., Stack, field/frame order, SwapUV...), script
+    and property functions (Width, PixelType, IsFloat16, propGet..., Eval...), audio and cache functions.
+    Statistics (AverageLuma, YPlaneMax...) get their input as 32 bit float: the numbers are those of the 32 bit
+    float clip. The plane filters (ExtractY, UToY, YToUV, CombinePlanes...) are wrapped: they also fill planes
+    with integer values. The lists are in avisynth.cpp, next to the built-in function tables.
+  - Output format parameters (Expr format, Overlay output, Show* and Version pixel_type, CombinePlanes
+    pixel_type): a 16 bit float format there is made as 32 bit float and rounded. The temporary "not supported
+    yet" errors of step 2 are gone. As for 32 bit float, ShowRed / Overlay need a float source for a float output.
+  - Plugins (C++ and C, also the bundled ones) are not wrapped: they get the 16 bit float clip as it is
+    (IsFloat16, avs_is_float16 tell them).
+  - Test: helper/float16/phase3.cpp, every case F(H) == float_to_half(F(W)) with W the exact 32 bit float copy
+    of H (62 cases, wrapped and byte-moving filters, ScriptClip runtime calls, output formats).
+- 16 bit float, step 5: Expr, native (no more float32 wrap, no format string catching).
+  - Loads (x, and relative x[dx,dy] with every border mode) widen the half pixels exactly, the expression runs in
+    32 bit float, the store rounds to the nearest 16 bit float (round half to even, as ConvertBits). No clamp, as
+    for 32 bit float; above 65504: infinity.
+  - 16 bit float is float for the expression: scale_inputs, clamp_float, floatUV shift and the constants (ymin,
+    range_max...) as for 32 bit float (ExprBits). format="YUV420PH" from any input; 16 bit float input to any
+    output format.
+  - x86 JIT: SSE2/SSE4.1, AVX2 and AVX-512 code (vcvtph2ps / vcvtps2ph, the instructions the code inherited from
+    VapourSynth's Expr, completed: format selection, relative loads, zmm). They need F16C: a CPU without it (SSE
+    only, before Ivy Bridge) runs a 16 bit float plane in C. C: both interpreters (vector and scalar).
+    aarch64: the NEON JIT, see below.
+  - The "copy" shortcut (expression "x") compares the sample type too: 16 bit float to 16 bit integer converts.
+    The constant "fill" shortcut writes the 16 bit float value. LUT mode: not for float (as for 32 bit float).
+  - Test: helper/float16/phase5.cpp, 501 cases, every x86 path (opt=1,2,3,5,6), each Expr(H) == float_to_half of
+    Expr(W) on the same path (arithmetic, math functions, relative loads with all border modes, two inputs,
+    scale_inputs, clamp_float, half <-> integer and float output, fill and copy). Speed (helper/float16/
+    expr_bench.cpp, 4K 4:2:0, one thread): "x 0.5 * 0.1 +" C 62-66 ms, SSE2 5, AVX2 4, AVX-512 4-5 ms;
+    32 bit float: C 32, JIT 7-7.5 ms (half moves half the bytes).
+- 16 bit float, step 5b: the aarch64 NEON JIT of Expr loads and stores 16 bit float.
+  - fcvtl / fcvtl2 (16 bit float to float, exact) in the loads, also the relative loads and their edge gathers;
+    fcvtn / fcvtn2 in the store (round by FPCR, to nearest even by default, as the C code and x86). Base ARMv8
+    conversions, no FP16 arithmetic extension. Encodings checked against llvm-mingw's assembler
+    (helper/expr_jit_check/a64enc_test: 10681 words, FCVTL/FCVTN included) and Arm's A64 XML.
+  - Rows of relative loads are not hoisted for 16 bit float (as for 32 bit float): hoisting measured the same.
+  - RPi 5, native GCC 14 build: helper/float16 phase1..phase5 all pass (phase5: 501 Expr cases, C and NEON).
+    4K 4:2:0, one thread, ms per frame: "x 0.5 * 0.1 +" half 9.2 (C 103), 32 bit float 11.6-12.0, 16 bit
+    integer 13.2; "x[-1,0] x[1,0] + x 2 * + 0.25 *" half 15.7 (C 260), 32 bit float 10.7, 16 bit integer 21.7.
+- 16 bit float, step 6: the plane filters (planeswap.cpp), native; they left the float32 wrap (the Swap table is
+  "none" again, CombinePlanes' pixel_type is not caught any more).
+  - Output formats keep the source's sample format: the family or'd with its sample bits (CS_GENERIC_Y | bits
+    and so on) instead of a switch over the bit depth, which turned 16 bit float into 16 bit integer (Y16).
+  - Filled planes in 16 bit float, the 32 bit float value rounded: neutral chroma (UToY), the luma 126/255 and
+    opaque alpha (YToUV without clipY), missing planes of CombinePlanes (chroma 0, alpha 1.0, black).
+  - Clips of the same bit depth but another sample type (16 bit float and 16 bit integer) are rejected by YToUV
+    and CombinePlanes.
+  - The wrap's mode lookup is one hash lookup per built-in function call now (a table built once).
+  - Test: helper/float16/phase3.cpp (68 cases, the plane filters with their fills), tests_phase3.txt.
+- 16 bit float, step 7: Show* (ShowChannel in layer.cpp), native; out of the float32 wrap, their pixel_type is not
+  caught any more.
+  - Output format: 16 bit float sources (planar only) give YUV444PH / RGBPH by default; the short names get
+    "H" / "PH" ("y" -> YH, "rgbap" -> RGBAPH, "yuv420" -> YUV420PH). A 16 bit float source with a 16 bit integer
+    format, packed RGB64 included, or the reverse, is an error (the bit depth check alone passed them).
+  - Fills in 16 bit float: neutral chroma 0.0, opaque alpha 1.0. The plane itself is copied as it is.
+  - Test: helper/float16/phase3.cpp (76 cases, 8 Show* cases against the 32 bit float result), tests_phase3.txt.
+    tests_phase2.txt: ShowRed(RGB32, pixel_type="YH") now says "must be 16 for YH" (was "32 for Y32", from the
+    wrap's format rewrite).
+- 16 bit float, step 8: Overlay, out of the central wrap. Overlay::Create does the 32 bit float pre/post itself,
+  as it does for YUY2 and packed RGB (convert in, convert back): half base, overlay and mask clips to 32 bit float
+  (exact), a half output= given to the filter as its 32 bit float twin, the result rounded to half when output=
+  names a half format, or without output= when the base clip is half. The output string is Overlay's own
+  parameter now, not caught by the wrap. Results are the same as before (same conversions, same order).
+  - Test: helper/float16/phase3.cpp (78 cases, Overlay with mask and with an offset RGBA overlay),
+    tests_phase3.txt (output formats, half/float mixes, 16 bit integer output error).
+- 16 bit float, step 9: Version reads its 16 bit float pixel_type (or clip=) itself: the 32 bit float message
+  clip + ConvertBits(16.0), then SingleFrame (as ColorBars: frame 0 converted once, static for every frame
+  number). With that no function needs its output format caught: the wrap's
+  format parameter (format_param, the 32 bit float twin rewrite) is removed; the wrap only converts 16 bit float
+  clip arguments and rounds a 32 bit float result back.
+  - Test: helper/float16/phase3.cpp (79 cases, Version clip=YUV420PH), tests_phase3.txt.
+- 16 bit float, step 10: the resizers, native; the Resample table left the float32 wrap.
+  - Vertical: the 32 bit float kernels (C, SSE2, AVX2, AVX-512, NEON) are templates on loader / storer classes
+    (as the fused ConvertBits functions): 16 bit float is widened in registers (F16C vcvtph2ps, NEON fcvtl; SSE2
+    and C: scalar), the arithmetic is unchanged, the store rounds to nearest even (vcvtps2ph, fcvtn). The 32 bit
+    float instantiation is the old code. Chosen as the 32 bit float kernel is, so the result is bit-identical to
+    ConvertBits(32) - resize - ConvertBits(16.0) on every CPU level (an AVX2 CPU without F16C, none known, would
+    take the SSE2 one). Reads half the bytes: a vertical-only resize is quicker than in 32 bit float.
+  - Horizontal: its 32 bit float kernels gather and permute source samples, so they keep reading 32 bit float:
+    strips of rows (the program's max_scanlines) are widened into a 32 bit float buffer and the result is rounded
+    from a second one (the padded row functions of ConvertBits). No frame-sized copy.
+  - Two passes (width and height change): the first gives 32 bit float to the second (one rounding at the end, as
+    the wrap did); PointResize keeps 16 bit float between them (it only copies samples).
+  - Speed (helper/float16/resize_bench.cpp, 3840x2160 4:2:0 source, one thread, i7-11700 AVX-512, fps half /
+    wrap / 32 bit float): Spline36Resize(1920, 1080) 109 / 65 / 117, LanczosResize(7680, 4320) 44 / 18 / 37,
+    BilinearResize(3840, 1080) 557 / 83 / 296, BicubicResize(1920, 2160) 145 / 76 / 242, PointResize(1920, 1080)
+    131 / 76 / 177.
+  - Test: helper/float16/phase6.cpp, 756 cases: 9 formats (odd sizes, 4:1:1, YUVA, RGBAP, Y) x 21 resizes (every
+    kernel, one and two passes, both pass orders, sub-pixel windows, force) x CPU levels (all, avx2, sse2, none),
+    each R(H) == float_to_half(R(W)). ARM64: compiles with llvm-mingw; qemu (WSL, GCC 12 cross build): phase6
+    378/378 (NEON and C).
+- 16 bit float, step 11: Merge, MergeChroma, MergeLuma, native; the Merge table left the float32 wrap.
+  - The 32 bit float kernels, weighted (SSE2, AVX2, NEON; in overlay/blend_common*) and average (C, SSE2, AVX2),
+    are templates on a sample IO class: 16 bit float widened at the load (F16C, NEON fcvtl; SSE2 scalar),
+    rounded once at the store, the arithmetic unchanged; the 32 bit float instantiation is the old code. Chosen
+    as the 32 bit float kernel is, so bit-identical to the wrap on every CPU level. merge_plane_float16 (full
+    planes, padded rows: no scalar tails).
+  - The C weighted merge for 16 bit float widens a row into 32 bit float and calls the 32 bit float C function:
+    a twin loop was 1 ULP off on AArch64 GCC, which contracted p1 * inv + p2 * w into an FMA differently in the
+    vectorized 32 bit float loop and the scalar 16 bit float one.
+  - The weight rules (0 and 1 return a clip, 0.5 averages) follow 32 bit float for 16 bit float (is_float), not
+    the integer weight scale of the 16 bits.
+  - MergeLuma: a 16 bit float and a 16 bit integer clip (the same component size) are refused.
+  - Test: helper/float16/phase7.cpp, 425 cases (Merge weights 0 / 0.3 / 0.5 / 0.75 / 0.999 / 1, MergeChroma,
+    MergeLuma with another planar format; 9 formats; CPU levels all, avx2, sse2, none), each F(H1, H2) ==
+    float_to_half(F(W1, W2)). qemu AArch64 (NEON and C): 213/213; phase1..phase6 pass there too.
+  - RPi 5, native GCC 14 build: phase1..phase7 all pass (NEON and C; phase6 378/378, phase7 213/213).
+    Resizers, 3840x2160 4:2:0 source, one thread, fps half / wrap / 32 bit float (NEON): Spline36Resize(1920,
+    1080) 37 / 30 / 41, LanczosResize(7680, 4320) 8.0 / 6.5 / 8.3, BilinearResize(3840, 1080) 127 / 58 / 149,
+    BicubicResize(1920, 2160) 55 / 40 / 68, PointResize(1920, 1080) 65 / 44 / 72: quicker than the wrap, not yet
+    as quick as 32 bit float (the vertical NEON half load widens 4 samples per load; the H pass uses strips).
+- 16 bit float resizers on ARM64 (NEON), vertical pass: 8 samples per load and store (one 128 bit load widened by
+  fcvtl / fcvtl2, one store narrowed by fcvtn / fcvtn2) instead of 4. 32 bit float uses the same loop (two
+  128 bit loads): the same instructions per lane, the same output (RPi 5: 672 32 bit float resize cases hash-equal
+  to r5128, NEON and C). RPi 5 BilinearResize(3840, 1080) from 4K 4:2:0, 16 bit float: 127 -> 132 fps.
+  The horizontal pass stays on 32 bit float row strips (each source pixel widened once per row). Tried: the NEON
+  32 bit float H kernel loading 16 bit float per tap. Neighbouring output pixels share taps, so a source pixel is
+  widened 4-12 times (2x down to 2x up), and fcvtl competes with the FMAs: BicubicResize(1920, 2160) 55 -> 53 fps,
+  LanczosResize(7680, 4320) 8.0 -> 6.4 fps; 32 bit float in, 16 bit float out (stores only): no gain. Not kept.
+  See https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/FilterSDK/FilterSDK.html#what-s-new-in-the-api-v15
+- 16 bit float, step 12: Levels, Limiter, RGBAdjust, native; the Levels table left the float32 wrap (Tweak and
+  MaskHS stay on it: they change U and V together).
+  - A pointwise filter (each output sample depends only on the same plane's input sample) is a table per plane on
+    16 bit float: 65536 input values. core/float16_pointwise.cpp makes the table with the filter's own 32 bit float
+    code: the filter runs once on a 256x256 4:4:4 32 bit float frame holding every 16 bit float value (widened),
+    followed by ConvertBits(16.0). Each entry is the wrap's result for that value on the same CPU path; NaN and
+    infinity included. The frames then go through the tables in place (identity tables, e.g. an untouched alpha
+    plane, are skipped). The 32 bit float filter code is not changed.
+  - Not pointwise: Levels dither=true (position dependent), Limiter show= (marks by the other planes), RGBAdjust
+    analyze=true (draws text) and conditional=true (per frame parameters). These run the wrap's steps inside the
+    filter: ConvertBits(32), the filter, ConvertBits(16.0).
+  - Speed (helper/float16/levels_bench.cpp, 3840x2160 4:2:0 or RGBP, one thread, fps half / wrap / 32 bit float):
+    i7-11700: Levels(0.1, 1.5, 0.9, 0.05, 0.95) 118 / 7.1 / 6.6, Levels without gamma 125 / 45 / 67, Limiter()
+    127 / 46 / 60, RGBAdjust(1.2, 0.9, 1.1, rg=1.5) 68 / 4.8 / 5.3, RGBAdjust(1.2, 0.9, 1.1) 58 / 8.0 / 10.
+    RPi 5 (NEON): Levels with gamma 55 / 4.1 / 4.2, without 55 / 40 / 52, Limiter() 55 / 40 / 52, RGBAdjust 26 /
+    1.7 / 1.8. Limiter show="luma": 51 / 49 / 73 (x86), the wrap's steps.
+  - Test: helper/float16/phase8.cpp, 448 cases (Levels gamma / coring / dither, Limiter limits, paramscale,
+    min > max, show=, RGBAdjust scale / bias / gamma / alpha / analyze, Tweak, MaskHS; 8 formats; CPU levels all,
+    avx2, sse2, none), each F(H) == float_to_half(F(W)). qemu AArch64 and RPi 5 (GCC 14, NEON and C): 224/224;
+    phase1..phase7 pass there too.
+- RGBAdjust, 32 bit float: per channel, gamma 1 (the default, no rg/gg/bg/ag) skips the double precision pow;
+  pow(x, 1.0) returns x, so the output is the same (14 cases incl. alpha, negative scale, analyze: hash-equal to
+  r5129 on x86 at all, avx2, sse2, none, and on the RPi 5, NEON and C). 4K RGBP, one thread, fps:
+  RGBAdjust(1.2, 0.9, 1.1) 10 -> 43 (i7-11700), 1.8 -> 20 (RPi 5); RGBAdjust(1.2, 0.9, 1.1, rg=1.5) (G and B
+  skip it) 5.3 -> 6.8, 1.8 -> 4.6. The 16 bit float tables are made faster too.
+- 16 bit float, step 13: ColorYUV, Invert, Greyscale native by the per plane tables of step 12 (Color and Greyscale
+  tables and Invert left the float32 wrap).
+  - ColorYUV (its 32 bit float code is an Expr): tables when no analyze, autowhite, autogain, conditional or
+    showyuv; those run the wrap's steps inside. The _ColorRange it writes (levels="TV->PC" etc.) depends on the
+    source's frame properties: it is taken from a ColorYUV instance on the 32 bit float source and written on each
+    table path frame (new optional per frame hook of Float16Pointwise).
+  - Invert: tables for any channels. Greyscale: YUV is tables (the chroma tables are constant: filled, not looked
+    up); RGB mixes the channels: the wrap's steps inside.
+  - Table frames: a table whose entries are all the same is a fill (Greyscale chroma: 115 -> 146 fps).
+  - Speed (helper/float16/levels_bench.cpp, 3840x2160 4:2:0, one thread, fps half / wrap / 32 bit float):
+    i7-11700: ColorYUV(gain_y=20, off_y=-5, cont_u=30) 137 / 51 / 120, ColorYUV(gamma_y=50, levels="TV->PC")
+    135 / 33 / 55, Invert() 137 / 54 / 145, Greyscale() 146 / 83 / 166. RPi 5: 55 / 27 / 42, 55 / 8.2 / 9.2,
+    55 / 46 / 122, 69 / 65 / 100 (the table loop is scalar: about 55 fps for any table at 4K on the RPi 5;
+    Invert's 32 bit float NEON code is quicker there).
+  - Test: helper/float16/phase8.cpp now 748 cases (ColorYUV gain / offset / contrast / gamma / levels / coring /
+    f2c / autogain / analyze / autowhite, Invert channels, Greyscale YUV and RGB), and the _ColorRange property of
+    each result must equal the 32 bit float one. qemu AArch64 and RPi 5 (NEON and C): 374/374; phase1..phase7
+    pass.
+- 16 bit float, step 14: the runtime functions (conditional_functions.cpp) native, out of the float32 wrap.
+  - The 32 bit float statistics read through a row source: 32 bit float the frame row, 16 bit float a row widened
+    by the SIMD row function. Same loops and order: the values and types of the 32 bit float copy.
+  - min / max loop: locals and branchless compares (same semantics); 32 bit float results unchanged.
+  - *Difference: 16 bit float with 16 bit integer is refused; with 32 bit float the 16 bit float clip is widened.
+  - ScriptClip, 4K, fps half / wrap / 32 bit float (i7-11700): AverageLuma 116 / 70 / 120,
+    YDifferenceFromPrevious 109 / 47 / 125, PlaneMinMaxStats(1.0) 57 / 44 / 59. Test: helper/float16/phase9.cpp.
+- 16 bit float, step 15: Layer table native; Mask, ColorKeyMask, Subtract stay on the float32 wrap.
+  - Layer: the base window under the overlay (rounded out to the chroma grid) is cropped, run by the 32 bit float
+    Layer, rounded to 16 bit float and pasted back; samples outside it are not touched.
+  - ResetMask: per plane tables (a fill); MergeRGB/MergeARGB: plane copy, target RGBPH/RGBAPH ("y", "rgbap" too).
+  - 4K, one thread, fps half / wrap (i7-11700): Layer 640x360 overlay 66 / 29, ResetMask 67 / 34, MergeRGB 20 / 9.
+    Tests: helper/float16/phase10.cpp, layer_bench.cpp.
+- 16 bit float, step 16: Text table native; Compare refuses 16 bit float itself (no float support, as before).
+  - Bitmap font: the 32 bit float renderer on a 32 bit float copy of the text rectangle (+ chroma kernel margin),
+    rounded back once; one copy for all lines of a multi-line text (shared chroma samples are rounded once).
+  - GDI (Subtitle, gdi=true): the 32 bit float formula per touched sample, 16 bit float load / store.
+  - ShowCRC32: CRC of the 16 bit float bytes (was: of the 32 bit float copy). Info: the real format.
+  - 4K, one thread, fps half / wrap (i7-11700): Text 387 / 51, Subtitle 393 / 57. Tests: helper/float16/phase11.cpp,
+    text_bench.cpp.
+- 16 bit float, step 17: AddAlphaPlane native: alpha fill is the 16 bit float code of the 32 bit float value
+  (opacity / mask as for 32 bit float); a 32 bit float mask clip is rounded, a 16 bit integer one refused.
+  Test: helper/float16/phase10.cpp.
+- 16 bit float, step 18: Bob off the float32 wrap: its two vertical resizers are the native 16 bit float ones.
+  RemoveAlphaPlane was already native (pixel_type keeps the sample type). Tests: phase6.cpp, phase10.cpp.
+- 16 bit float, step 19: AddBorders, LetterBox off the float32 wrap (the Transform table is native now): the
+  border is the 16 bit float code of the 32 bit float color. With r= the blur still runs on a 32 bit float copy,
+  since a 16 bit float border cannot hold the exact color it starts from. Test: phase6.cpp.
+- 16 bit float, step 20: Tweak, MaskHS off the float32 wrap. Tweak runs its 32 bit float code on strips of 16
+  rows widened to 32 bit float (F16C / NEON row converters), the dither patterns kept in place; MaskHS reads
+  16 bit float and writes a YH mask. Tests: phase8.cpp, levels_bench.cpp.
+- 16 bit float, step 21: Focus off the float32 wrap. Blur / Sharpen: both passes in one filter on 32 bit float
+  strips (two native filters would round between them); an output row needs only the source rows
+  next to it, so the strips give the whole-plane result. The strips stay in the cache: quicker than 32 bit float.
+  TemporalSoften: 32 bit float rows of each frame, the scene change SAD in the 32 bit float summing order.
+  SpatialSoften: YUY2 only, as before. Tests: phase12.cpp, focus_bench.cpp.
+- 16 bit float, step 22: ConvertFPS off the float32 wrap: the blend is Merge's 32 bit float weighted merge on
+  16 bit float loads / stores (F16C / NEON), zone= stays YUY2 only. ConvertBackToYUY2 forwards to ConvertToYUY2,
+  which reads 16 bit float itself: off the wrap, the same YUY2 output. Test: phase13.cpp.
+- 16 bit float, step 23: Mask, ColorKeyMask, Subtract off the float32 wrap: their 32 bit float code on rows
+  widened by the F16C / NEON row converters, the result rounded once (ColorKeyMask: alpha 0 or kept as it is).
+  Test: phase13.cpp.
+- 16 bit float, step 24: the Edit table off the float32 wrap. Dissolve: Merge's 16 bit float weighted merge.
+  Fade*: the color clip is also made in 32 bit float (BlankClip on a 32 bit float template, no source frame is
+  converted) and blended with the widened rows: the color rounded to 16 bit float would be 1 ULP off. FadeIO
+  builds its two Dissolves itself. Test: phase13.cpp.
+- 16 bit float, step 25: the Resize (ReduceBy2), Combine (MultiOverlay) and Misc tables off the float32 wrap.
+  ReduceBy2 family: strips of 16 output rows widened to 32 bit float, the float code, one rounding; ReduceBy2 (a
+  vertical and a horizontal filter) runs both passes in its horizontal filter, as under the wrap. MultiOverlay,
+  SkewRows: move bytes (SkewRows' tail fill: byte 128, as for every format). FixLuminance,
+  FixBrokenChromaUpsampling, PeculiarBlend: YUY2 only. Test: phase13.cpp.
+- 16 bit float, step 26: the Convolution table off the float32 wrap. GeneralConvolution: its 32 bit float code
+  on a ring of matrix size rows widened to 32 bit float, one rounding per output row. (Without the wrap a 16 bit
+  float clip would have taken the integer path by its bit depth.) Test: phase13.cpp.
+- 16 bit float, step 27: the Histogram table off the float32 wrap, no built-in filter table is wrapped now.
+  Classic, Levels, Color, Color2: the 32 bit float drawing reads the source's 32 bit float copy, the source part
+  of the output is copied in 16 bit float, only the drawn part is rounded. Luma: a table of all 65536 codes made
+  by the 32 bit float formula. The other modes refuse 16 bit float, as 32 bit float. Test: phase13.cpp.
+- 16 bit float, step 28: VfW export (AviSource on a script, VirtualDub, ...): every format exports the same bytes
+  and FourCC as its 32 bit float copy (silent 16 bit integer YUV, planar RGB(A) as RGB64 with
+  OPT_Enable_PlanarToPackedRGB); formats without a FourCC are refused the same way. No code change (since the
+  ConvertBits step). Bundled plugins: ImageWriter (DevIL, greyscale) took YH as 16 bit integer, the VirtualDub filter
+  proxy took 16 bit float YUV as 16 bit integer: both refuse it now. Test: vfw_export.cpp.
+- C API loader (FilterSDK/c_loader): V15 was already in (avs_is_float16, avs_is_float_sample, their fallbacks,
+  has_at_least_v15). The example hosts print the clip's bits and sample type (integer or float, by
+  avs_is_float_sample: avs_bits_per_component is 16 for 16 bit float too) and the V15 formats.
+- Blur, Sharpen, planar 8-32 bit: one filter (AdjustFocusHV) instead of the vertical and the horizontal filter in a
+  chain. Per plane and strip of rows the vertical pass runs in place in the output frame, then the horizontal one,
+  while the strip is in the cache. Strip height as the horizontal resizer's: 3/4 of the L2 cache (AEP_CACHESIZE_L2)
+  over the source + output row bytes (512 KB L2, 4K: 51 rows of 8 bit luma, 12 of 32 bit float); 8-32 rows measured
+  about the same, 64+ fall out of L2. Same output (old/new hashes, all formats and CPU levels); whole planes one
+  after the other would give only 1.3x. Packed formats: as before.
+- Blur, Sharpen, planar: AVX2 kernels for 32 bit float (the 16 bit float buffer too; 8 and 16 bit had them),
+  AVX-512 (F+BW) kernels for 8, 16 bit and 32 bit float, both passes. The float kernels use FMA: up to 1 ulp
+  off the C / SSE2 output (speed about the same as separate multiply and add: memory bound). 8 bit stays at
+  ~450 fps (memory bound). Float horizontal: no C row end (masked last step; AVX2 and AVX-512 give the same
+  output), AVX-512 one load per 16 samples, neighbours by valignd (unaligned loads split cache lines).
 - C API loader moved from the installed headers to the FilterSDK/c_loader samples.
   Copy the chosen loader and avisynth_c_loader_common.h into your project.
   CMake location: share/doc/avisynth/examples/c_loader.
@@ -536,6 +1014,26 @@ Bugfixes:
   comparing the output of the different CPU paths, then analysed and fixed with AI tools. Some were reported by users.
 
 Bugfixes, bugs in normal use:
+- Fix: SkewRows, above 8 bit: the padding of the last line (when the skewed rows do not fill it) was written as
+  byte 128: 0x8080 = 32896 at 10-14 bit (out of range), -4.7e-38 for 32 bit float, -7.6e-6 for 16 bit float
+  (black). Now mid grey of the format: 1 << (bits - 1), 0.5 for float. Existed since 2016 (Y16 / Y32 input).
+- Fix: BlankClip, AddBorders, LetterBox, YUVA 10-16 bit integer: the alpha byte of color was shifted like Y, U, V
+  (255 -> 1020 at 10 bit, 65280 at 16 bit), so an opaque color was not opaque (0.4% of the other clip showed
+  through in Layer / Overlay), and the same clip made at 8 bit and converted by ConvertBits gave 65535. Alpha is
+  full range everywhere else (RGB(A) fills, 32 / 16 bit float, ConvertBits, ResetMask, AddAlphaPlane): now
+  a * max / 255, as the planar RGB(A) fill (255 -> 1023 / 65535). Y, U, V stay shifted (limited range).
+  Existed since the 10-16 bit formats (2016).
+- Fix: VirtualDub filter proxy (LoadVirtualdubPlugin filters): 32 bit float input stopped with "32 bit float
+  colorspaces are supported"; now "float colorspaces are not supported". Existed since 3.4.0.
+- Fix: FlipVertical, FlipHorizontal, Y+Alpha (YA) clips: the alpha plane was not copied, the output held whatever
+  the new frame's memory had. The alpha copy was inside the chroma plane branch, which YA does not enter.
+  Existed since 3.7.6 (new YA formats).
+- Fix: ColorKeyMask, 32 bit float (and 16 bit float): a pixel was keyed when each component was at most the key
+  color + tolerance, any amount below the key color passed. IsCloseFloat was the unsigned IsClose trick
+  (a - b + t <= 2t), which in float has no lower bound; now |a - b| <= t. Existed since r2487.
+- Fix: MultiOverlay on Y+Alpha (YA) clips: "GetPlaneWidthSubsampling not available on Y or YA pixel type". The
+  constructor took YA for a subsampled format, and GetFrame asked the subsampling of its alpha plane. Existed
+  since 3.7.4.
 - Fix: two host threads using one environment at the same time shared their call stack state. The per-thread data
   (ScriptEnvironmentTLS) exists only for AviSynth's own threads (Prefetch workers); threads started by the host
   had none and all used the core's copy:
@@ -601,6 +1099,50 @@ Bugfixes, bugs in normal use:
 - Fix: near the SetMemoryMax limit (MC_NodAndExpandCache), a growing cache took one slot from the least recently
   used cache of the device, but read the size of itself instead of that cache (cache-> instead of old_cache->), and
   set the other cache's limit to that size - 1: it shrank too much, or not at all. Existed since AviSynth+ MT (2014).
+- Fix: a GUI play loop longer than the frames fitting under SetMemoryMax froze AviSynth and the GUI (gispos, AvsPmod:
+  timeline range of 800 frames played in a loop, QTGMC(Preset="Fast", FPSDivisor=2).Spline36Resize(1920,1080),
+  with or without Prefetch). From the 3rd round on every frame took 0.5-0.9 s, memory went to 6.4 GB with the
+  default 4 GB limit, and SetMemoryMax(1024) froze the same way. Three causes:
+  - The cache registered last (FrontCache, in AvsPmod the display ConvertToRGB32 output, the biggest frames) was
+    never shrunk under memory pressure: it was kept out of the list the shrinking walks. It grew to all 800 RGB32
+    frames (6.6 GB) while every other cache, QTGMC's temporal ones included, was cut to 0 and each frame went
+    through the whole chain about 2400 times. It is in the list now, as the most recently used cache.
+  - A cache grew for a loop it could never hold. Every frame of the loop came back after being evicted, which
+    counts as proof of reuse, so the cache grew by one slot per frame, the memory limit took slots back, and so on.
+    But in an LRU cache a cycle longer than the capacity hits nothing. The ghost list now remembers the capacity and
+    the miss count when each frame was evicted: their sum with the misses since then is the capacity the frame would
+    have needed (its LRU stack distance; shrinks do not count, so pressure cannot make a cycle look longer). A cache
+    grows only if that many frames of its size fit in SetMemoryMax (all of it: the other caches give way).
+    Short cycles (up to 16 frames: temporal windows) always grow, so the limit stays soft. In the loop above the
+    1080p caches do not grow, the 720x576 QTGMC output holds the 800 frames, and only the resize is computed again.
+  - Each frame allocation over the limit took one slot from every cache, dozens of frames for one request. Now it
+    takes slots from the least recently used caches only until the request is covered, and not below the slots
+    that served hits in a cache's last two shrink windows. If nothing is left to take, memory goes over the limit:
+    the frames in flight of a temporal chain may need more than SetMemoryMax, and recomputing them is worse.
+  - Allocation started taking cache slots at 85% of SetMemoryMax (a 15% reserve), the growth checks went up to the
+    limit: a loop between the two grew and was cut back on every round. One mark now, the limit itself, so the
+    caches may fill SetMemoryMax (before they also did, past the 85%, but only by thrashing).
+  Play loop of 800 frames, 3rd / 5th round, peak memory: default limit 467 ms / -, 6.4 GB -> 11 / 2.9 ms per frame,
+  2.5 GB; SetMemoryMax(1024) 848 ms / -, 6.4 GB -> 11 / 3.3 ms, 680 MB; SetMemoryMax(8000) 16 / 12 ms, 6.8 GB ->
+  11 / 3.9 ms, 8.0 GB. 8K (50 MB frames) with Prefetch(8), SetMemoryMax(4096): AvsPmod play loop 28.9 s, 9.4 GB ->
+  20 s, 4.1 GB. Same 8K chain with a 28-frame read-ahead (MPC-HC), 6 rounds: SetMemoryMax(6000) 14.4 s -> 14.1 s,
+  5.9 GB; 5300 17.7 s -> 17.6 s; 3 rounds at SetMemoryMax(2048) 23 s at 5.2 GB (the uncounted output cache held
+  everything) -> 22-24 s at 3.3-3.6 GB (the frames in flight and the read-ahead do not fit in 2 GB, the limit is
+  exceeded as little as they need).
+  The cache regression set (bookmarks, #270, #379, encodes, QTGMC, MDegrain, Srestore, the
+  ScriptClip TDecimate/ChangeFPS switching of doom9 p=2053179 on a 10 minute clip) is unchanged: none of it reaches
+  the limit. Existed since 3.4.0 (FrontCache, SetMemoryMax support 2014); the growth part since 3.7.7 development.
+- Fix: physical CPU count (AEP_PHYSICAL_CPUS, the default thread count of Prefetch() is that + 1) on Windows builds
+  made with MinGW GCC or llvm-mingw (the ARM64 release among them): it was a fixed 4 on any machine, the real count
+  was read under MSVC only. MSVC builds used GetLogicalProcessorInformation, which sees the caller's processor group
+  only (at most 64 logical CPUs). Now GetLogicalProcessorInformationEx(RelationProcessorCore) for all groups, with
+  any compiler, looked up at run time (the old function is the fallback on XP). 8-core CPU: GCC build 4 -> 8.
+  Existed since 2016 (GCC builds of the core).
+- Fix: physical CPU count on Linux: distinct topology/core_id values were counted, but core_id restarts per
+  package (2 sockets x 4 cores gave 4) and, on some ARM SoCs, per cluster (big.LITTLE 4+4 gave 4), maybe per die.
+  Now the distinct topology/thread_siblings_list values (the CPUs sharing a core, as the kernel lists them) of the
+  online CPUs are counted; only cpuN folders are read. Checked on WSL2 (i7-11700: 8) and on test sysfs trees.
+  Existed since 3.6.0.
 - Fix: the $PluginFunctions$ list, read by tools such as AVSMeter, split the function names of a plugin whose DLL
   file name contains spaces (e.g. TimeStretch 泳装 ű.dll gave the entries 泳装 and ű_TimeStretch). The space is
   written as _ in the listed name now, so every entry stays one token and the pairs stay aligned. The name
@@ -920,6 +1462,14 @@ Bugfixes, accuracy: rounding, limited range levels:
 Bugfixes, same output on every CPU, OS and compiler:
   The C, the x86 SIMD and the aarch64 NEON paths, or two runs of the same script, gave different output. Found by
   comparing them, and by the sanitizer builds (planes left unset kept the content of a reused frame buffer).
+- Fix: Expr: % (modulo) in the JIT (x86 SSE2 / AVX2 / AVX-512, aarch64 NEON) was wrong when |x/d| >= 2^24, also
+  with the wrong sign and |r| > |d| (e.g. 52435044 % 1.54406011 gave -0.579, fmodf 0.965), and differed from the
+  C path. The float quotient is not exact from 2^24 on, and from 2^31 on cvttps2dq overflowed. Now the usual
+  case stays one exact step; lanes with a larger quotient (rare: a movemask branch) are reduced in a loop by
+  |d| * 2^k, a multiple of |d| with a quotient below 2^24: every round exact, at most 12 rounds for any pair of
+  floats, denormal divisors too. Special values as fmodf: d inf gives x (was NaN), x inf or NaN, d 0 or NaN
+  give NaN. Checked against fmodf on 25 million pairs (C model) and the JIT against C on 4 million (every x86
+  level, NEON under qemu). Existed since % was added (r2574).
 - Fix: Tone() (Sine, Square, Triangle, Sawtooth): the samples depended on how the audio was requested. The phase
   was accumulated sample by sample from the start of each request, so one long GetAudio and smaller requests, or
   a seek, gave different last float bits. The phase is now computed from the absolute sample position,
@@ -956,10 +1506,13 @@ Bugfixes, same output on every CPU, OS and compiler:
 Bugfixes, crash or hang on unusual parameters or input:
   Most of them found by AddressSanitizer (ASan) builds: memory access outside the frame or the buffer, division by zero, endless
   loop. Most need an unusual parameter or input.
+- Fix: Layer (Add, Subtract, Mul, Fast) on subsampled YUV with an odd x or y inside the base: the last partial
+  chroma column/row read past the overlay's chroma and alpha planes (crash, e.g. YUVA420 32 bit float). Those
+  reads now get the overlay's edge samples, as Overlay clamps its mask. Existed since 3.7.6.
 - Fix: ArrayAdd, ArrayIns and ArraySet with a new dictionary key past 32767 elements stored a negative array size
   (AVSValue::array_size is a short, the constructor cast the int size): crash at the next use, e.g. ArraySize or
-  reading an element. Now an error: "ArrayAdd: the array size limit (32767) is reached"; the new a[] = v gives
-  the same limit. Existed since 3.6.0.
+  reading an element. Test builds r5024-r5111: an error ("the array size limit (32767) is reached"); since r5114
+  such arrays work (see "Arrays of more than 32767 elements" above). Existed since 3.6.0.
 - Fix: TimeStretch with 17-32 audio channels crashed the host (stack buffer overflow, 0xC0000409), with any
   tempo, rate or pitch: SoundTouch's anti-alias filter (FIRFilter::evaluateFilterMulti, the C routine for 3 or
   more channels) summed into a stack array of 16 while SOUNDTOUCH_MAX_CHANNELS is 32. The samples pass the rate
@@ -1076,6 +1629,9 @@ Bugfixes, undefined behaviour, NaN parameters, cosmetics:
   Undefined behaviour (UB): an operation whose result the C++ standard leaves open, e.g. a NaN converted to an
   integer or a shift by 32 bits; the compiler may do anything. Here the result was not used or was the same on the
   tested platforms. Found by UndefinedBehaviorSanitizer (UBSan) builds.
+- Fix: resizers (the horizontal pass): a target width that does not fit the chroma subsampling (e.g. 4:1:1 width
+  not mod 4) gave "Resize: Planar destination height must be a multiple of 4."; the message says width now.
+  Found by the 16 bit float resizer test. Existed since AviSynth+ r1555 (2013, the horizontal resizer rewrite).
 - Fix: ResampleAudio (int16 and float paths): the input samples kept from the previous request were moved to the
   start of the buffer with memcpy, although source and destination overlap whenever the request advances by less
   than the kept part ("Assume 32bit separation is okay"). memcpy on overlapping memory is undefined; MSVC's copies

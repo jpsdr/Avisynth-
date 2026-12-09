@@ -148,6 +148,14 @@ Note that some modes can be similar to :doc:`Overlay <overlay>`, but the two fil
 
     offset position of the ``overlay_clip``
 
+    On subsampled YUV (4:2:0, 4:2:2, YUY2 ...) an odd ``x`` or ``y`` places the luma
+    exactly, but the overlay's chroma (and the chroma part of the mask) goes to the chroma
+    sample to the left of / above it: up to one luma pixel off. It is hardly visible, but
+    a moving overlay keeps moving in 1 pixel steps. For exact placement convert the clips
+    to 4:4:4 first, then convert the result back, e.g.
+    ``Layer(base.ConvertToYUV444(), ovr.ConvertToYUV444(), x=11, y=7).ConvertToYUV420()``.
+    Before 3.7.6 the offsets were rounded down to even values instead.
+
 .. describe:: threshold
 
     Changes the transition point of op = "darken", "lighten.".
@@ -326,6 +334,10 @@ Changelog
 |                 |   the point sampled kernels; 4:1:1, 4:1:0: tent or triangle   |
 |                 |   filters, new "mpeg2" kernel for 4:1:0; clamped mask edges   |
 |                 |   (see :doc:`Overlay <overlay>`'s ``placement``).             |
+|                 | | 16 bit float (half) support.                                |
+|                 | | Fix: crash at an odd ``x``/``y`` on subsampled YUV: the     |
+|                 |   last partial chroma column/row uses the overlay's edge      |
+|                 |   samples.                                                    |
 +-----------------+---------------------------------------------------------------+
 | 3.7.6           | | Layer: Add "mulovr" mode (Overlay-style multiply, YUV(A)    |
 |                 |   only)                                                       |
