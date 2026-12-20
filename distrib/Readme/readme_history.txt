@@ -9,6 +9,29 @@ For online documentation check https://avisynthplus.readthedocs.io/en/latest/
 Actual:
 https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/changelist377.html
 
+20261220 3.7.6.r5173 (pre 3.7.7)
+--------------------------------
+All changes since r5164, in short (details: "3.7.7 development" below):
+- Fix: BlackmanResize: keep_center and placement had no effect. Its signature has one more parameter (taps)
+  before force than the other resizers, but keep_center was read from the force slot and placement from the
+  keep_center slot. A value of the wrong type gives the default, so keep_center was always true and placement
+  always "auto" (a debug build asserted). Existed since 3.7.4.
+- Fixed docs: MaskHS and Tweak
+- Fix: Amplify, AmplifydB, Normalize, MixAudio: the factor is kept in double, each sample multiplied in double and
+  rounded once. Was a 17 bit fixed point factor for 16/32 bit integer audio: a gain error on 32 bit (24 bit
+  sources: FLAC, PCM, TrueHD), overflow from +84 dB, silence below -108 dB. Same output on every CPU; new AVX2
+  and NEON code: x64 with AVX2 up to 4.5x quicker, 16 bit on ARM64 slower (double lanes only). Existed since
+  classic AviSynth.
+- New $Plugin!<name>!Params$ global variable for hosts (AvsPmod calltips): the parameter strings of every overload
+  of a function, one per line. $Plugin!<name>!Param$ is unchanged (the last registered overload).
+- The main form of overloaded built-ins (AssumeFPS, ChangeFPS, MergeChroma, Assert, SetFilterProp, ...) is
+  registered last, so $Plugin!<name>!Param$ gives it. No call picks another overload.
+- Frame cache: a range played again from the start, each time further (play to 10 s, back to the start, to 15 s,
+  to 20 s, ...) no longer fills the whole SetMemoryMax budget with one cache that gives no hits afterwards
+  (flossy_cake, doom9 p=2053614: 1080p/4K resizes with Prefetch(4), r5164 4 GB, now 600-950 MB; 3.7.5 490 MB).
+  A frame coming back counts as steady reuse only while the cache is catching up with it. See "Frame cache
+  sizing" below. Other access patterns are unchanged.
+
 20261209 3.7.6.r5164 (pre 3.7.7)
 --------------------------------
 All changes since r5111, in short (details: "3.7.7 development" below):
@@ -468,6 +491,17 @@ Additions, changes:
   into two entries. $PluginFunctions$ now writes such spaces as _ (see the fix below): one entry per name again, but
   not the exact name, a script cannot call it in that form. ListAutoloadedFunctions gives the exact names; use
   $Plugin!<name>!Param$ for the parameters of each name. The autoload must have run (AutoloadPlugins()).
+- New $Plugin!<name>!Params$ global variable, for hosts (AvsPmod calltips): the parameter strings of every overload
+  of a built-in or plugin function (plain and canonical "<plugin file name>_<function>" names), one per line, in
+  registration order. A parameter string already listed is not repeated; an overload without parameters is an
+  empty line. $Plugin!<name>!Param$ holds only the last registered overload and is unchanged (compatibility).
+  32 built-in functions have more than one overload, e.g. propSet: "csn[mode]i", "csi[mode]i", "csf[mode]i",
+  "css[mode]i", "csa", "csc[mode]i"; $Plugin!propSet!Param$ is only "csc[mode]i", the clip value variant.
+  The main form of these built-ins is now registered last, so it is the last line of !Params$ and the value of
+  !Param$: AssumeFPS, ChangeFPS, ConvertFPS (ci[]i), AlignedSplice, UnalignedSplice (cc+), MergeChroma, MergeLuma
+  ([weight]f, not the legacy name), Assert (b[message]s), ArraySet, ArrayDel (index form), SetFilterProp (ss.[mode]i).
+  No call picks another overload: these overloads never match the same arguments. Trim and AudioTrim stay as they
+  are, their order is the overload resolution (Trim(c, 0, 10) matches the end= and length= forms too).
 - New AudioStats(clip, float "threshold", bool "per_channel"): reads the audio once, returns its levels as a
   dictionary-style array at script load time: min, max, peak, peak_db, peak_sample, rms, rms_db, mean, clipped,
   loose_peak, loose_peak_db; per_channel=true adds "channels", keyed by the channel mask names (FL, FC, LFE...) or
@@ -508,7 +542,22 @@ Additions, changes:
     times each was evicted.
   - A request for a frame evicted at least once adds one slot, but at most 32 in a row ("unproven" growth).
   - A request for a frame evicted at least twice proves steady reuse and resets that budget, so a cycle (bookmarks
-    visited in turn, a range played again) is cached as a whole.
+    visited in turn, a range played in a loop, random access in a range) is cached as a whole. Steady means that
+    the cache is catching up with the frame or is close to it. The gap is the number of slots the frame lacked
+    (the slots it would have needed to be a hit, minus the capacity):
+    - catching up: the gap is not larger than the last time the frame came back (tolerance 1/8, at least 16).
+      In a cycle of any length the gap shrinks as the cache grows. The distance itself is no measure: a frame
+      coming back from the ghost list always comes from beyond the capacity, so its distance grows with the cache.
+    - close: the gap is at most twice the capacity, the cycle fits in three times the cache; a short cycle is
+      proven at its first repeat.
+    A range played again from the start, each time further (play to 10 s, back to the start, to 15 s, 20 s,
+    25 s), runs ahead of the cache: its gap grows (about 270, 400, 550 slots) and stays far above the capacity,
+    so the cache stops after 32 slots. Counting every frame evicted twice as proof made one cache grow to the
+    whole SetMemoryMax budget for it (doom9 p=2053614, ColorBarsHD with 1080p/4K resizes and Prefetch(4):
+    a 607-slot 1080p cache, 3.8 GB) and, kept by the shrink floor below, hold it while the script was open,
+    without any hit after the range outgrew it. Now 600-950 MB (3.7.5 490 MB). A 400-frame loop played over
+    and over is still cached from its 4th round, the cache test cases (#270, #379, bookmarks, read-ahead,
+    scrub, Prefetch, ScriptClip branches) are unchanged; random seeking (150 jumps of 1-30 s) the same.
   - A hit in a slot added by that unproven growth proves the slot: frames that come back only once, but always at
     the same short distance, are kept. Example: two filters reading the same source a few frames apart, like
     TDecimate's read-ahead and a ChangeFPS in another ScriptClip branch.
@@ -1014,6 +1063,10 @@ Bugfixes:
   comparing the output of the different CPU paths, then analysed and fixed with AI tools. Some were reported by users.
 
 Bugfixes, bugs in normal use:
+- Fix: BlackmanResize: keep_center and placement had no effect. Its signature has one more parameter (taps)
+  before force than the other resizers, but keep_center was read from the force slot and placement from the
+  keep_center slot. A value of the wrong type gives the default, so keep_center was always true and placement
+  always "auto" (a debug build asserted). Existed since 3.7.4.
 - Fix: SkewRows, above 8 bit: the padding of the last line (when the skewed rows do not fill it) was written as
   byte 128: 0x8080 = 32896 at 10-14 bit (out of range), -4.7e-38 for 32 bit float, -7.6e-6 for 16 bit float
   (black). Now mid grey of the format: 1 << (bits - 1), 0.5 for float. Existed since 2016 (Y16 / Y32 input).
@@ -1419,9 +1472,33 @@ Bugfixes, accuracy: rounding, limited range levels:
 - Fix: Expr cmin, scale_inputs="floatUV", 8-16 bit clips: it was half a step too high and rounded up, 17 instead of
   16 at 8 bit, 65 instead of 64 at 10 bit. Existed since 3.5.0 (2020).
 - Fix: Histogram "classic", 32 bit float, limited range, bits above 8: position was x*(2^bits-1) instead of x*255<<(bits-8).
-- AmplifydB: 10^(dB/20) in double from the double script value, rounded to float once (was powf on float): the
-  factor can change by one float step. AmplifydB(-peak_db) with an AudioStats value now gives exactly 1.0 peak
+- AmplifydB: 10^(dB/20) in double from the double script value (was powf on float): the factor can change by one
+  float step. AmplifydB(-peak_db) with an AudioStats value now gives exactly 1.0 peak
   (was 0.99999994 or 1.00000012, the latter clipped when converted to integer).
+- Fix: Amplify, AmplifydB, Normalize, MixAudio: the factor is kept in double, each sample is multiplied in
+  double and rounded once (half up, as before), integer results saturated. Was: 16/32 bit integer audio used a
+  17 bit fixed point factor int(factor*131072+0.5), sample*factor>>17 (plus a 32 bit MSVC inline asm copy),
+  float audio a float factor (two roundings).
+  - 32 bit integer: the factor was exact to 1/131072 only, a gain error: Amplify(0.7) of a full scale sine was off
+    by up to 6488 LSB (gain 0.99999564), AmplifydB(-80) by 0.07 dB. 24 bit sources come as 32 bit integer from
+    the FFmpeg based source filters (FLAC, PCM, TrueHD), so this path is common.
+  - a factor of 16384 (+84 dB) or more overflowed the fixed point int: inverted, clipped garbage.
+  - a factor below 1/262144 (about -108 dB) became 0: silence.
+  - 16 bit integer and float: output changes by up to one step (1 LSB or one float step).
+  Now each sample is sample * factor computed in double, rounded half up; a product within about 1e-11
+  (16 bit) or 5e-7 (32 bit) below a .5 tie rounds up too, as the decimal value does: 5 * 0.7 gives 4.
+  The multiply and the offset add are kept apart by the clamp, so no compiler fuses them into an FMA (GCC
+  contracts by default, aarch64 C code too; MSVC /fp:contract): the same output on every CPU and compiler.
+  New AVX2 and NEON code for Amplify, AmplifydB and Normalize (filters/intel/amplify_avx2.cpp,
+  filters/aarch64/amplify_neon.cpp), same output as C.
+  Speed, AVSMeter -audio, 20 Amplify on 8 channels, 10 minutes, seconds, old -> new:
+    MSVC x64:      16 bit 5.4 -> 1.2, 32 bit 5.8 -> 2.0, float 2.1 -> 0.8 (C path: 5.9, 5.6, 1.0)
+    GCC 15 Linux:  16 bit 4.0 -> 1.2, 32 bit 3.8 -> 1.9, float 0.9 -> 0.8 (C path: 3.8, 5.1, 1.6)
+    RPi 5 (A76), GCC 14: 16 bit 3.1 -> 5.6, 32 bit 4.9 -> 4.9, float 2.2 -> 2.0 (C path: 6.7, 7.6, 2.2)
+  Without AVX2 the double math costs up to 2x (GCC 32 bit and float), well below 1 ms per second of audio.
+  NEON has two double lanes only, against the old fixed point's integer pipes: 16 bit stays slower there.
+  MixAudio has no SIMD code.
+  Existed since classic AviSynth.
 - Fix: Histogram("audiolevels"): RMS level: the mean square of the 16 bit samples was an integer division, rounded down
   before the log: too low near silence, e.g. a mean square of 0.6 showed -96 dB (the "no signal" value) instead of
   -92.5 dB. Now in double. dB values are 10*log10(x^2/32768^2), the same formula as AmplifydB; the
