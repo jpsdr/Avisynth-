@@ -160,6 +160,12 @@ Additions, changes
   split it in two. There such spaces are now written as ``_`` (one entry per name, but not the exact name, it cannot be
   called in that form). Use ``$Plugin!<name>!Param$`` for the parameters of each name.
   See :doc:`plugins <syntax/syntax_plugins>`.
+- New ``$Plugin!<name>!Params$`` variable for hosts (calltips): the parameter strings of every overload of a
+  built-in or plugin function, one per line. ``$Plugin!<name>!Param$`` holds only the last registered overload
+  (e.g. ``propSet`` with a clip value, of its six) and stays as it was. The main form of AssumeFPS, ChangeFPS,
+  ConvertFPS, AlignedSplice, UnalignedSplice, MergeChroma, MergeLuma, Assert, ArraySet, ArrayDel and SetFilterProp
+  is now registered last, so ``!Param$`` gives it; scripts pick the same overloads as before.
+  See :doc:`plugins <syntax/syntax_plugins>`.
 - New :doc:`AudioStats <corefilters/audiostats>`: audio levels (peak, RMS, clipped samples, loose peak), also per
   channel, as an array of named values at script load time.
 - SSRC: keeps the last 4 seconds of its output and runs one ``GetAudio`` at a time (own lock, ``MT_NICE_FILTER``:
@@ -171,7 +177,9 @@ Additions, changes
 - TimeStretch: the same 4 second output history and ``GetAudio`` lock; in the same test the host audio is
   bit-identical to a sequential read (it differed in 94% of the bytes).
 - Frame cache sizing: a cache grows when an evicted frame is requested again, but at most 32 slots in a row
-  unless frames come back steadily (evicted at least twice) or the added slots are hit; it gives slots back when only
+  unless frames come back steadily (evicted at least twice, and the cache is catching up with them: bookmarks, loops,
+  random access in a range; not a range replayed from the start each time further) or the added slots are hit;
+  it gives slots back when only
   its front is used (down to 0 when it is never hit, never below the deepest slot that was ever hit).
   AvsPmod bookmarks (30 bookmarks on QTGMC: 138 ms per jump in 3.7.6, cached from the 3rd cycle on) and stepping
   back after playing (#379: 2.4 GB and still growing, now 410 MB) are both cached; encoding is unchanged or faster.
@@ -267,6 +275,9 @@ the output of the different CPU paths, then analysed and fixed with AI tools. So
 
 Bugs in normal use
 ^^^^^^^^^^^^^^^^^^
+- Fix: :doc:`BlackmanResize <corefilters/resize>`: ``keep_center`` and ``placement`` were read from the wrong
+  argument slots and had no effect (``keep_center`` was always true, ``placement`` always "auto").
+  Existed since 3.7.4.
 - Fix: :doc:`SkewRows <corefilters/skewrows>`, above 8 bit: the padding of the last line was byte 128 (10-14 bit:
   out of range, 32 / 16 bit float: black); now mid grey for every format. Existed since 2016 (Y16 / Y32 input).
 - Fix: :doc:`BlankClip <corefilters/blankclip>`, :doc:`AddBorders <corefilters/addborders>`,
@@ -464,6 +475,14 @@ Output changes by a rounding step; the values now match ConvertBits and the othe
 - AmplifydB: the dB to factor conversion is calculated in double: ``AmplifydB(-peak_db)`` of an
   :doc:`AudioStats <corefilters/audiostats>` value gives the exact factor (was up to one float step off). See
   :doc:`Amplify <corefilters/amplify>`.
+- Fix: :doc:`Amplify, AmplifydB <corefilters/amplify>`, :doc:`Normalize <corefilters/normalize>`,
+  :doc:`MixAudio <corefilters/mixaudio>`: the factor is kept in double and each sample is multiplied in double,
+  rounded once (16/32 bit integer audio was a 17 bit fixed point factor, float audio a float factor). 32 bit audio
+  was off by up to several thousand LSB (a gain error, e.g. 0.99999564 instead of 1); a factor of 16384 (+84 dB) or more
+  overflowed, below about 1/262144 (-108 dB) the output was silence. 16 bit and float output changes by up to one
+  step. New AVX2 and NEON code (Amplify, AmplifydB, Normalize). x86 with AVX2: integer audio 2 to 4.6 times
+  faster than before, float up to 2.6 times; without AVX2 up to about 2 times slower. ARM64 (Raspberry Pi 5): 16 bit
+  about 1.8 times slower, 32 bit and float the same. Same output on every CPU. Existed since classic AviSynth.
 - Fix: Histogram ``"audiolevels"``: the RMS level was calculated from a mean square rounded down to an integer, too
   low near silence (e.g. -96 dB instead of -92.5 dB). dB values use the same formula as ``AmplifydB``; full scale shows
   ``0.00dB`` instead of ``-0.00dB``.
