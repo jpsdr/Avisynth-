@@ -9,6 +9,30 @@ For online documentation check https://avisynthplus.readthedocs.io/en/latest/
 Actual:
 https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/changelist377.html
 
+20261223 3.7.6.r5193 (pre 3.7.7)
+--------------------------------
+All changes since r5173, in short (details: "3.7.7 development" below):
+- Frame cache: cycles longer than 64 frames (play loops, bookmarks, scrubbing) reserve the memory of the whole
+  cycle, all reservations together within half of SetMemoryMax. The range played again from the start, each time
+  further, filled the 4 GB again from the 30 s round on (flossy_cake, doom9 p=2053630: play to 10, 15, ..., 40 s):
+  the 720p cache right after the source caught up with it and took 3.5 GB, the same speed. Now 0.5 GB (3.7.5
+  452 MB).
+- ConvertToRGB32, ConvertToRGB24 from 8-16 bit planar YUV(A): one filter instead of the 4:4:4 -> planar RGB ->
+  packed RGB chain, the same output. AVX2, AVX-512, NEON. RGB32 about 2-6x quicker (2160p YV12, default bicubic, one
+  thread: AVX2 16.3 -> 4.9 ms, AVX-512 10.5 -> 3.9 ms).
+- Two-part matrix string for YUV <-> RGB: ConvertToRGB32("709:f=>rgb:l"), ConvertToYUV444(matrix="rgb:l=>709:l").
+- YUV to YUV matrix conversion: ConvertToYUV444(matrix="601:l=>709:l"). Only the matrix, not the primaries: acceptable
+  for 601 <-> 709, not recommended for 2020.
+- Planar YUV <-> RGB conversions, aarch64: NEON code instead of the compiler-vectorized C, the same output. Raspberry Pi 5,
+  1080p: 8 bit 187 -> 359 fps, 10 bit 172 -> 354 fps.
+- Script parser: 58 function calls nested into each other overflowed the 1 MB stack on x64 (error or crash), now more
+  than 600 work. Script function calls nested into each other need less stack, too.
+- Script parser: 60fps=24 is an error, it silently set a variable "fps".
+- ConvertFPS(0.01, zone=0): endless loop, now an error. ConvertFPS crash with a 0 fps source: now an error.
+- ConvertToY(bits=16), ConvertToY8 from Y or YUY2: bit depth was not changed.
+- VideoFrame::GetPixelType() was wrong for 4:4:4 and 4:4:0 after propSet, Crop, SeparateFields, SwapUV (#534).
+- Clang on Linux: the build links the C++ library it compiles with, libc++-dev is not needed any more.
+
 20261220 3.7.6.r5173 (pre 3.7.7)
 --------------------------------
 All changes since r5164, in short (details: "3.7.7 development" below):
@@ -216,6 +240,37 @@ TL;DR, the most important changes since 3.7.6 (details: "3.7.7 development" belo
 Every change of the 3.7.7 pre-releases in detail, in one place (the short lists above say which build has what).
 
 Additions, changes:
+- ConvertToXXX, YUV to RGB and RGB to YUV: two-part matrix string "[matrixname][:range]=>matrixname:range",
+  source => target. Gives the range of both sides in one call; before, the range of the RGB side came only from
+  the frame property (source) or from "same" (target).
+    ConvertToPlanarRGB("709:f=>rgb:l")        full YUV to limited RGB, rounded once
+                                              (before: "709:f", then ConvertBits(8, fulls=true, fulld=false))
+    ConvertToYUV444(matrix="rgb:l=>709:l")    limited RGB source without a frame property
+                                              (before: propSet("_ColorRange", 1) first)
+    ConvertToRGB32("=>rgb:l")                 matrix and range of the source from the frame properties
+  - Left side: what is not written is auto (the frame property, then the default). A written matrix or range wins
+    over the frame property. Right side: name and range are always needed; "same" copies the range of the left side,
+    "auto" is the default of the format.
+  - The sides must match the clip and the target ("rgb" for RGB). The old-style names (Rec709, PC.709, Average) are not
+    accepted here: they describe the range of both sides, Average is not a standard matrix.
+  - Error where there is no matrix conversion: RGB to RGB, Greyscale, Histogram. The converters ignored such a string
+    there. A matrix without "=>" is still ignored where it has no use (YUV to YUV, RGB to RGB).
+  - Strings without "=>" work as before.
+  Rules, examples and errors:
+  https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/convert.html#matrix-two-part-form
+- ConvertToXXX, YUV to YUV: matrix and range conversion with the two-part matrix string, "601:l=>709:l", in one step.
+  Does the job of the old ColorMatrix plugin, and replaces
+    ConvertToPlanarRGB(matrix="601:l", bits=32).ConvertToYUV444(matrix="709:l", bits=8)
+  Without bits=32 the two calls lose the values outside of 0..255 in RGB; the one step conversion has no RGB clip.
+  - Only the matrix (and range) changes, not the primaries and transfer: acceptable for 601 <-> 709 (CIEDE2000 up to
+    about 2), not recommended for 2020 (709 shown as 2020: up to 12, greens, cyans and skin tones). A real conversion
+    needs linear RGB, e.g. avsresize.
+  - Before, the matrix string was ignored there, and still is without "=>".
+  - The source matrix must be known: written, or from _Matrix. Rec.601 is not assumed.
+  - 8-16 bit and float, "bits" and "quality" as in YUV <-> RGB. SSE2, AVX2 and NEON code. Subsampled formats go through
+    4:4:4. The same matrix on both sides or a Y clip: only the range changes, as with ConvertBits, no 4:4:4.
+  - _Matrix and _Range are set, _Primaries and _Transfer are left as they are.
+  https://avisynthplus.readthedocs.io/en/latest/avisynthdoc/corefilters/convert.html#matrix-yuv-to-yuv
 - Expr, x64, AVX-512 (F, CD, BW, DQ, VL: SetMaxCPU level avx512base): the JIT code uses zmm registers, 16 pixels per
   register (1 or 2 registers per stack element as the AVX2 single/dual mode), 32 vector registers. The AVX2
   generator is generic in the register width. Comparisons, logic operators, ?:, sgn and the masks in exp, log,
@@ -558,6 +613,15 @@ Additions, changes:
     without any hit after the range outgrew it. Now 600-950 MB (3.7.5 490 MB). A 400-frame loop played over
     and over is still cached from its 4th round, the cache test cases (#270, #379, bookmarks, read-ahead,
     scrub, Prefetch, ScriptClip branches) are unchanged; random seeking (150 jumps of 1-30 s) the same.
+    Played a few rounds further (to 30, 35, 40 s, doom9 p=2053630) a cache with small frames catches up with the
+    range all the same: the 720p cache right after ColorBarsHD+Subtitle grew to 1200 slots, 3.5 GB of the 4 GB
+    limit, with hits but at the same speed (its frames are the cheapest to make again; the six resizes above it
+    run anyway). So a cycle longer than 64 frames is started only if the cache can reserve the memory of all of it,
+    and all reservations together may take half of SetMemoryMax: 0.5 GB to the end (3.7.5 452 MB). Two branches,
+    each with a cache that could afford the cycle, cannot take a half each, and do not stop half-way with two loops
+    that are never hit. A loop whose end is moved out a few frames each time stops at the half as well. Up to 64
+    frames is a working window (temporal radius, read-ahead of a player, Prefetch): it may take the whole limit, as
+    8K frames need it.
   - A hit in a slot added by that unproven growth proves the slot: frames that come back only once, but always at
     the same short distance, are kept. Example: two filters reading the same source a few frames apart, like
     TDecimate's read-ahead and a ChangeFPS in another ScriptClip branch.
@@ -614,6 +678,12 @@ Build environment:
   has /EHsc, the targets add /EHa. The Visual Studio generator merges both into one project setting and hid it.
   /EHsc is removed from CMAKE_CXX_FLAGS after project() for MSVC-like compilers; all targets (core and plugins) keep
   /EHa only. Found with the CMake build of AVSMeter, which got the same two fixes.
+- Fix: Clang on Linux: CMake added "c++" (LLVM's libc++) to the linked libraries and to Libs.private of avisynth.pc for
+  every Clang, but on Linux Clang compiles with GCC's libstdc++ headers. Without the libc++-dev package the link failed:
+  "cannot find -lc++". CMake asks the headers now (__GLIBCXX__): "stdc++" for libstdc++, "c++" otherwise (macOS, BSD,
+  llvm-mingw, or -DCMAKE_CXX_FLAGS=-stdlib=libc++ on Linux). The link line and avisynth.pc of macOS and llvm-mingw
+  builds are the same as before. libc++-dev and libc++abi-dev are removed from the Raspberry Pi steps in posix.rst.
+  Existed since 3.7.3.
 - Fix: the build failed with a current macOS SDK (MacOSX 27.2, its libc++ includes fewer headers transitively):
   avs_core/core/cache.cpp called free and realloc (audio cache) without including <cstdlib>, it compiled only
   because other headers happened to bring it in. Found with a Windows-hosted cross build for macOS arm64
@@ -1063,6 +1133,12 @@ Bugfixes:
   comparing the output of the different CPU paths, then analysed and fixed with AI tools. Some were reported by users.
 
 Bugfixes, bugs in normal use:
+- Fix (#534): VideoFrame::GetPixelType() (C: avs_video_frame_get_pixel_type) was wrong for YUV 4:4:4 and 4:4:0 without
+  alpha after propSet, propDelete, propClearAll, propCopy, Crop, SeparateFields, SeparateRows, SwapUV, and in any filter
+  or plugin that uses MakePropertyWritable or SubframePlanar: YV24 (0xA000030B) became YV411 (0xA0000309).
+  SubframePlanar changes RGBA to RGB in the stored pixel_type (it drops the alpha plane), but tested only the
+  CS_RGBA_TYPE bit, which is part of the horizontal subsampling (CS_Sub_Width_1) in YUV formats. Now only for RGB.
+  The clip's VideoInfo and the pixels were right. Existed since 3.7.3 (GetPixelType, V10).
 - Fix: BlackmanResize: keep_center and placement had no effect. Its signature has one more parameter (taps)
   before force than the other resizers, but keep_center was read from the force slot and placement from the
   keep_center slot. A value of the wrong type gives the default, so keep_center was always true and placement
@@ -1336,6 +1412,9 @@ Bugfixes, bugs in normal use:
   The matrix now carries the destination range explicitly and starts from all zero.
   (YUV->RGB from float with limited RGB output was also misread as full range, offset 16/255 rounded to 0.)
   Existed since 3.7.6.
+- Fix: ConvertToY with bits, and ConvertToY8: the bit depth of a Y or YUY2 source was not changed: Y10 with
+  ConvertToY(bits=16) stayed Y10, YUY2 gave Y8, ConvertToY8 on Y10 gave Y10. ConvertToPlanarGeneric::Create returned
+  a Y clip as is, before the bit depth step. Now the same as ConvertToY().ConvertBits(bits). Existed since 3.7.6.
 - Fix: ConvertToXXXX with interlaced=true, 4:2:0 involved: uv_height/2 was rounded down, so with e.g. 8x6 YV24 or
   720x486 YUY2 to 4:2:0 the woven chroma had one row less than the output plane, and BitBlt copied that row from
   outside the source frame. Now an error: "height isn't mod4", mod8 when 4:2:0 <-> 4:1:0. This also replaces the
@@ -1667,6 +1746,11 @@ Bugfixes, crash or hang on unusual parameters or input:
 - Fix: Animate, linear integer interpolation is exact (128 bit intermediates); it could be one off already within 32 bit.
   Float interpolation is exact for equal start and end values: in 3.7.5 e.g. Tweak endHue=360.0 at both ends came out
   above 360, an error (Doom9 report). A frame range over 2^31 (negative start_frame) overflowed, only theoretical.
+- Fix: ConvertFPS with zone (switch mode, YUY2): endless loop in GetFrame when (height + vbi) * new fps < source fps, e.g.
+  ConvertFPS(0.01, zone=0) on a 25 fps, 480 line clip: the step of the loop, the target lines per source frame, was 0.
+  Now an error, which gives the lowest frame rate. Division by zero (crash) for a 0 fps source, AssumeFPS(0,1), in both
+  modes: error. Too high frame rate with zone: the line count did not fit into an int, error with a clear message.
+  Existed since classic AviSynth.
 - Fix: ApplyRange, Animate without extra arguments: assertion in debug builds (empty array access).
 - Fix: RGBAdjust, ColorYUV analyze=true: stack buffer overflow in the text of the statistics on very large float pixel
   values or on only NaN pixels.
@@ -1695,6 +1779,20 @@ Bugfixes, crash or hang on unusual parameters or input:
   Existed since classic AviSynth.
 - Fix: ChangeFPS(0) (numerator 0) crashed with an integer division by zero (linear=true, the default); now an
   error, as a 0 denominator. Existed since classic AviSynth.
+- Fix: script parser: a name that starts with a digit gave no error: "60fps = 24" set a variable "fps" (seen in a
+  script on doom9, p=2050290: "60fps=MBlockFps(...)", then "Prefetch" did not get that clip). The number ended
+  at the first character that did not fit, and statements need no separator, so 60 was a statement of its own (its
+  value is dropped) and "fps = 24" the next one. The same with "a=3.7.6" (3.7, then .6), "a=1b=2", "$FF_a=3".
+  Now a letter, "_" or a second decimal point directly after a number is an error:
+    '60fps' is not a valid number, and a name cannot start with a digit
+  "60 fps=24" and "a=1 b=2" in one line remain valid. "0xFF", "100L", "1.5f" were errors already ("I don't know what
+  'xFF' means"), the message is clearer now. Existed since classic AviSynth.
+- Fix: script parser: stack overflow on many function calls nested into each other, f(g(h(...))). Every nested call
+  kept two arrays of 1024 elements on the stack (8 KB on x86, 16 KB on x64), nested array indexes one. With a 1 MB
+  stack the limit was 118 calls in classic AviSynth 2.6 (x86, a "stack overflow" script error) and 57 on x64, where
+  the next one gave "Parse: Unrecognized exception!" or crashed the host without a message. The arrays are sized by
+  the real argument count now, on the heap: more than 600 calls on x64.
+  Existed since classic AviSynth (the arrays); the crash at least since 3.7.5.
 - Fix: Expr, C code path: stack overflow with "pow 3". The optimizer replaces "x 3 pow" by "x dup dup * *",
   which needs one stack element more than the parser counted; the C paths (vector and single pixel) allocate
   their stack by the parsed count and wrote past its end when the pow was at the deepest point of the
@@ -1755,6 +1853,29 @@ Bugfixes, undefined behaviour, NaN parameters, cosmetics:
   Why: C vs SIMD comparison tests no longer show these 1 LSB differences.
 
 Optimizations:
+- Optimization: ConvertToRGB32, ConvertToRGB24 (and ConvertToRGB giving these) from 8-16 bit planar YUV(A), 4:2:0,
+  4:2:2, 4:4:4, 4:1:1, 4:1:0: chroma upsampling, matrix and packing in one filter (ConvertYUVToPackedRGBFused).
+  Before: ConvertToYUV444 (a 4:4:4 frame), the matrix (above 8 bits to a planar RGB frame), then packing. Now row by row:
+  the horizontally upsampled chroma rows are kept in a small ring, the vertical chroma pass is done inside the matrix
+  loop, only the rows in work are in memory.
+  Use case: AvsPmod and players convert every shown frame to RGB32.
+  - Same output: it uses the coefficients of the resizer (any chromaresample, param1-3, ChromaInPlacement) and the same
+    arithmetic in the same order. Checked against the old chain bit by bit on AVX-512, AVX2 and NEON.
+  - interlaced=true on 4:2:0: the two fields are converted as two images, each with its own vertical chroma program.
+  - AVX2, AVX-512 (BASE) and NEON code for RGB32. RGB24, and limited range RGB from more than 8 bits, work on strips of
+    rows with the earlier kernels.
+  - Frames of 16 MB and more (2160p RGB32) are written with non-temporal stores (x86).
+  - One thread, i7-11700, ms per frame, AVX-512 / AVX2, before -> now:
+      2160p YV12 bicubic (default)      10.5 / 16.3 -> 3.9 / 4.9
+      2160p YV12 point                  10.5 / 14.4 -> 2.1 / 2.4
+      2160p YV16 bicubic                 9.9 / 19.4 -> 3.2 / 3.8
+      2160p YV24                         4.8 /  4.5 -> 2.4 / 2.6
+      2160p YUV420P10 bicubic           18.6 / 22.4 -> 5.0 / 6.8
+      2160p YV12 bicubic, RGB24         10.8 / 15.2 -> 8.6 / 8.8
+      1080p YV12 bicubic                 2.2 /  3.6 -> 0.95 / 1.2
+      1080p YV12 bicubic, interlaced     2.3 /  3.5 -> 0.95 / 1.2
+    Raspberry Pi 5, 2160p, fps: YV12 bicubic 17.4 -> 32.2, point 19.3 -> 58.8, YUV420P10 bicubic 13.0 -> 26.3.
+  - Not covered, the earlier chain: 16 and 32 bit float sources, 4:4:0, quality=true, x86 CPUs without AVX2.
 - Optimization: frame allocation near the SetMemoryMax limit (GetNewFrame): the caches are shrunk, then a frame
   buffer released by them is reused, then the other unused buffers are freed. Before, ShrinkCache freed every unused
   buffer of the device first (free threshold 0 on CPU), also those of the requested size, so the reuse step found
@@ -1865,6 +1986,19 @@ Documentation:
 - Optimization: aarch64 planar YUV <-> planar RGB / Y matrix conversions: the C path is now vectorized by GCC
   (#pragma GCC ivdep on the pixel loop). With 3 source and 3 destination planes GCC gave up on the runtime alias
   checks, so only RGB -> Y was vectorized before. Output unchanged.
+- Optimization: aarch64 planar YUV 4:4:4 <-> planar RGB matrix conversions: NEON code (convert_planar_yuvrgb_neon.cpp)
+  instead of the vectorized C: 8-16 bit and 32 bit float, also with a bit depth change. Same output as C (1388 cases
+  with GCC under qemu).
+  Mainly quicker by how it writes: a step computes all its pixels, then each of the three planes gets a whole 64
+  byte line (16 bit and float output). The integer matrix multiplies 16 x 16 -> 32 bit, without widening the
+  samples first.
+  Raspberry Pi 5, 1080p, one thread, GCC, fps before -> now, YUV to RGB / RGB to YUV:
+      8 bit                             187 -> 359 / 194 -> 362
+      10 bit                            172 -> 354 / 176 -> 354
+      16 bit                            171 -> 353 / 187 -> 210 (RGB to YUV is always the float matrix)
+      10 to 8 bit                       194 -> 234 / 194 -> 330 (YUV to full range RGB is the float matrix)
+      10 to 8 bit, limited range RGB    188 -> 329
+  Float output: from the same speed to twice as quick, depending on the buffer addresses.
 - Optimization: aarch64 NEON horizontal resizer, planar 8, 10-16 bit, any kernel size (generic, like the AVX2
   generic): per output pixel vmlal_s16 over 8 taps, vpaddq_s32 sums. Bit-identical to C. GCC compiled the C
   (SIMD-C) version into scalar loads and multiplies on aarch64.
