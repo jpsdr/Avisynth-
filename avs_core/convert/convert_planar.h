@@ -57,6 +57,10 @@ template<ConversionDirection direction, typename pixel_t_src, bool lessthan16bit
 void convert_yuv_to_planarrgb_c(BYTE* dstp[3], int dstPitch[3], const BYTE* srcp[3], const int srcPitch[3], int width, int height, const ConversionMatrix& m,
   int bits_per_pixel, int bits_per_pixel_target, bool force_float);
 
+// YUV(A) 4:4:4 8 bit -> packed RGB24/RGB32, C reference (bottom-up output, dstp is the top row of the frame)
+template<int pixel_step, bool source_has_alpha>
+void convert_yv24_to_rgb_c(BYTE* dstp, const BYTE* srcY, const BYTE* srcU, const BYTE* srcV, const BYTE* srcA, int dst_pitch, int src_pitch_y, int src_pitch_uv, int src_pitch_a, int width, int height, const ConversionMatrix& matrix);
+
 // useful functions
 template <typename pixel_t>
 void fill_chroma(uint8_t * dstp_u, uint8_t * dstp_v, int height, int row_size, int pitch, pixel_t val);
@@ -139,6 +143,29 @@ private:
   BitDepthConvFuncPtr conv_function_chroma; // 32bit float YUV chroma
   BitDepthConvFuncPtr conv_function_a;
 
+};
+
+// YUV(A) 4:4:4 -> 4:4:4, other matrix and/or range, optional bit depth change
+class ConvertYUV444Matrix : public GenericVideoFilter
+{
+public:
+  // _target_bit_depth: -1 no change
+  ConvertYUV444Matrix(PClip src, int matrix_in, int range_in, int _matrix_out, int _range_out, int _target_bit_depth, bool _quality, IScriptEnvironment* env);
+  PVideoFrame __stdcall GetFrame(int n, IScriptEnvironment* env) override;
+
+  int __stdcall SetCacheHints(int cachehints, int frame_range) override {
+    AVS_UNUSED(frame_range);
+    return cachehints == CACHE_GET_MTMODE ? MT_NICE_FILTER : 0;
+  }
+
+private:
+  int matrix_out;
+  int range_out;
+  ConversionMatrix matrix;
+  int source_bit_depth;
+  int target_bit_depth;
+  bool quality; // true: forced float matrix multiplication
+  BitDepthConvFuncPtr conv_function_a; // alpha, when the bit depth changes
 };
 
 class ConvertYV16ToYUY2 : public GenericVideoFilter
