@@ -741,7 +741,8 @@ Documentation
   and 3.7.6 installers).
 - New: ``make_release.bat`` (the release build) makes the macOS packages too: variants ``macos-arm64`` and
   ``macos-x86_64`` (on by default; they need Apple's SDK), checked like the Windows binaries (only system
-  libraries, ``@rpath`` install names, minimum macOS, arm64 signature, the plugin folder), joined into
+  libraries, ``@rpath`` install names, minimum macOS, arm64 signature, the plugin folder, complete unwind info
+  so that exceptions can be caught), joined into
   ``<name>_macOS_10.15+_universal-filesonly.tar.xz`` (stage pack) and ``.pkg`` (stage installer), in the
   SHA-256 list. Fix: ``-Stages a,b`` / ``-Variants a,b`` through ``make_release.bat`` arrived as one name.
 - :doc:`Resize <corefilters/resize>`: ``UserDefined2Resize`` links the external tool SincDownsizeCoeffs

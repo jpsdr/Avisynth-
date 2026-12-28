@@ -724,6 +724,12 @@ Build environment:
   <name>_macOS_10.15+_universal-filesonly.tar.xz (one architecture: _macOS_11.0+_arm64 / _macOS_10.15+_x86_64);
   installer: <name>_macOS_10.15+_universal.pkg; both in <name>-SHA256SUMS.txt. The Windows packs and
   installers are made only when Windows variants are built (a macOS-only run needs no Inno Setup).
+- macOS cross build: linked with -Wl,-dead_strip (toolchain file), so script errors can be caught by the host on Apple
+  silicon. Without it lld (23.1.4) writes empty unwind entries for arm64 object files without code; one of them hid
+  the entry of ExpRootBlock::Evaluate, and every script error ended in std::terminate ("terminating due to uncaught
+  exception of type AvisynthError"). Affects the arm64 half of the macOS packages r5164, r5173 and r5193, not the
+  official 3.7.6. make_release.bat stage check stops when an empty entry hides a function. Details:
+  contributing/cross_macos.rst.
 - New: make_release.bat -VcRedist both|redistonly|noredistonly (default both): every x86/x64 Windows installer
   also as <name>_no_vcredist<suffix>.exe, without the bundled VC++ redistributable (XP installer 33.3 -> 13.6 MB),
   with <name>-release-notes-vcredist.md: the runtime each one needs (Windows 10/11, Windows 7: 14.44, XP: 14.27 or

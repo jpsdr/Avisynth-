@@ -387,6 +387,15 @@ if ($Stages -contains 'check') {
         if ($foreign) { $problems += "$v`: $leaf compiled with libc++ headers $($foreign -join ', '), not the SDK's $SdkLibcxx" }
         $binds = & $Objdump --macho --bind --lazy-bind $lib | Out-String
         if ($binds -match '__hash_memory') { $problems += "$v`: $leaf imports std::__hash_memory (not in libc++ of older macOS)" }
+        # an empty unwind entry (encoding 0) at the address of a function which has a real one: an exception passing
+        # through it ends in std::terminate (lld, arm64, objects without code; -dead_strip in the toolchain file).
+        # A single empty entry is valid: assembly code without unwind info (libjpeg-turbo's NASM code)
+        $unwind = & $Objdump --macho --unwind-info $lib | Out-String
+        $entries = [regex]::Matches($unwind, 'function offset=(0x[0-9a-f]+), encoding(?:\[\d+\])?=(0x[0-9a-f]+)')
+        if ($entries.Count -eq 0) { $problems += "$v`: $leaf no unwind entries found" }
+        $hidden = $entries | Group-Object { $_.Groups[1].Value } |
+          Where-Object { $_.Count -gt 1 -and ($_.Group | Where-Object { [Convert]::ToUInt32($_.Groups[2].Value, 16) -eq 0 }) }
+        if ($hidden) { $problems += "$v`: $leaf empty unwind entry on top of a function at $(($hidden | ForEach-Object Name) -join ', ')" }
       }
       if ((Test-Path $f.core) -and -not (Select-String -Path $f.core -Pattern '/usr/local/lib/avisynth' -SimpleMatch -Quiet)) {
         $problems += "$v`: the core does not hold the plugin folder /usr/local/lib/avisynth"
