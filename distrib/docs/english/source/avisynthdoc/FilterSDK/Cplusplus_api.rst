@@ -2693,6 +2693,8 @@ Filter specifies that it needs no caching.
 
 Filter returns 1 to the CACHE_DONT_CACHE_ME query.
 
+It works only for ``MT_NICE_FILTER`` filters: ``MT_MULTI_INSTANCE`` and ``MT_SERIALIZED`` filters are always cached.
+
 ::
 
     int __stdcall NonCachedGenericVideoFilter::SetCacheHints(int cachehints, int frame_range)

@@ -338,6 +338,12 @@ int __stdcall MTGuard::SetCacheHints(int cachehints, int frame_range)
     return (ChildFilters[0].filter->GetVersion() >= 5) ? ChildFilters[0].filter->SetCacheHints(cachehints, 0) : 0;
   }
 
+  // MT_NICE_FILTER: the guard only exists to pass on the thread count, all other hints go to the filter.
+  // CACHE_DONT_CACHE_ME: CacheGuard::Create must see it, or Splice, SelectEvery, AssumeFPS... get a cache.
+  // The others: Splice passes cache size hints on to its source clips.
+  if (MTMode == MT_NICE_FILTER)
+    return (ChildFilters[0].filter->GetVersion() >= 5) ? ChildFilters[0].filter->SetCacheHints(cachehints, frame_range) : 0;
+
   return 0;
 }
 

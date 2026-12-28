@@ -1231,6 +1231,16 @@ Bugfixes, bugs in normal use:
   r5024 1.0 ms, now 0.44 ms per frame, 0.30 ms with the Subtitle optimization below (4:4:4 and Y8 were not
   affected: no chroma placement to read).
   Regression since 3.7.6.
+- Fix: filters that ask for no frame cache (CACHE_DONT_CACHE_ME) and are MT_NICE_FILTER got one: Splice (+, ++),
+  SelectEvery, SelectEven, SelectOdd, SelectRangeEvery, Interleave, SeparateFields, SeparateRows, AssumeFPS,
+  AssumeParity and the other field based ones, AudioDub, KillAudio, BlankClip, and plugins that do the same. Since
+  CACHE_INFORM_NUM_THREADS (3.7.6) an MTGuard is made around MT_NICE_FILTER filters as well, and it answered the
+  question itself with 0. It passes every hint to such a filter now. MT_MULTI_INSTANCE and MT_SERIALIZED filters are
+  always cached, as before. The caches cost time and memory only in long chains, 1000 frames, 64x64:
+    900 clips joined with ++: 3.7.5 5 ms, 3.7.6 244 ms, now 13 ms (154 -> 92 MB)
+    300x AssumeFPS: 3.7.5 2 ms, 3.7.6 165 ms, now 8 ms; 300x SelectEvery(1,0): 2 ms, 155 ms, now 8 ms
+  Such chains need about half the stack, too. Same output; the cache test cases read the source about as often as before.
+  Regression since 3.7.6.
 - Fix: near the SetMemoryMax limit (MC_NodAndExpandCache), a growing cache took one slot from the least recently
   used cache of the device, but read the size of itself instead of that cache (cache-> instead of old_cache->), and
   set the other cache's limit to that size - 1: it shrank too much, or not at all. Existed since AviSynth+ MT (2014).
