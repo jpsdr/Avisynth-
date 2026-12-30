@@ -122,7 +122,9 @@ them leave the two variants out (``-Variants``). Only macOS::
 
 The check stage verifies for every macOS library: only system libraries used (``libSystem``, ``libc++``),
 install name ``@rpath/<name>``, the CPU and the minimum macOS, a code signature on arm64 (ad hoc, which
-Apple silicon requires), and ``/usr/local/lib/avisynth`` (the plugin folder) in the core.
+Apple silicon requires), the SDK's libc++ headers, no empty unwind entry that hides a function's real one
+(exceptions could not be caught), and ``/usr/local/lib/avisynth`` (the plugin folder) in the core. The
+reasons are in :doc:`cross_macos`.
 
 Users see the Windows version in the names, not the toolset. Inside the script the variants are named by
 toolset (``-Variants``, build folders, log):
@@ -444,7 +446,8 @@ The ``check`` stage stops the release on any of these:
   missing, with a folder of the build machine, or with an escaped ``%_PDB%`` (see `PDB files`_);
 * an XP DLL importing a function that exists only from Vista on (condition variables, SRW locks,
   ``GetTickCount64``, ``Fls*`` and the like; a list of the usual suspects in ``make_release.ps1``).
-  Such a DLL builds without any message but does not load on XP; zstd's multithreading was such a case.
+  Such a DLL builds without any message but does not load on XP; zstd's multithreading was such a case;
+* a macOS library failing one of the checks listed at `What it produces`_.
 
 The pack stage logs the compression methods of each ``.7z`` and the oldest 7-Zip that extracts it, for
 the release notes. 7-Zip 23.00 and newer apply an ARM64 filter (method ``0A``) to ARM64 DLLs on their own;

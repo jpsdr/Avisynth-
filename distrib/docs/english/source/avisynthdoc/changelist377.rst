@@ -339,6 +339,9 @@ Bugs in normal use
   and the slot's frame reference forced the copy. A cache that is never hit shrinks to 0 now. Three Subtitles on
   1080p YV12: 3.7.6 0.79 ms, now 0.44 ms per frame, 0.30 ms with the Subtitle optimization below (3.7.5: 0.27 ms).
   Regression since 3.7.6.
+- Fix: filters that ask for no frame cache (``CACHE_DONT_CACHE_ME``: ``+``, ``++``, SelectEvery, SeparateFields, AssumeFPS,
+  Interleave, BlankClip and others) got one. Noticeable in long chains only: 900 clips joined with ``++``, 1000 frames:
+  3.7.5 5 ms, 3.7.6 244 ms, now 13 ms. Same output. Regression since 3.7.6.
 - Fix: near the ``SetMemoryMax`` limit, a growing cache took a slot from the least recently used cache using its own
   size instead of the other cache's size, so the other cache shrank too much or not at all. Existed since AviSynth+
   MT (2014).
@@ -741,7 +744,8 @@ Documentation
   and 3.7.6 installers).
 - New: ``make_release.bat`` (the release build) makes the macOS packages too: variants ``macos-arm64`` and
   ``macos-x86_64`` (on by default; they need Apple's SDK), checked like the Windows binaries (only system
-  libraries, ``@rpath`` install names, minimum macOS, arm64 signature, the plugin folder), joined into
+  libraries, ``@rpath`` install names, minimum macOS, arm64 signature, the plugin folder, complete unwind info
+  so that exceptions can be caught), joined into
   ``<name>_macOS_10.15+_universal-filesonly.tar.xz`` (stage pack) and ``.pkg`` (stage installer), in the
   SHA-256 list. Fix: ``-Stages a,b`` / ``-Variants a,b`` through ``make_release.bat`` arrived as one name.
 - :doc:`Resize <corefilters/resize>`: ``UserDefined2Resize`` links the external tool SincDownsizeCoeffs

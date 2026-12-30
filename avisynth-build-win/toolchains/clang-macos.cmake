@@ -88,6 +88,13 @@ set(CMAKE_EXE_LINKER_FLAGS_INIT    "-fuse-ld=lld -B${_avs_ld_dir}/")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld -B${_avs_ld_dir}/")
 set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld -B${_avs_ld_dir}/")
 
+# -dead_strip: needed for correct exception handling on arm64, not only for size. An object file without code
+# still has an empty local symbol (ltmp0) there, and lld (23.1.4) writes a "no unwind info" entry for it at the
+# address of the next object's first function. An exception passing through that function then ends in
+# std::terminate, a catch (...) does not help. With -dead_strip these symbols are gone. make_release checks it.
+# A link option, not CMAKE_*_LINKER_FLAGS_INIT: it works in an already configured build folder, too.
+add_link_options("-Wl,-dead_strip")
+
 # The install prefix is compiled into the core: the system plugin folder is
 # <prefix>/lib/avisynth (avisynth_conf.h). CMake's default on a Windows host would be
 # "C:/Program Files (x86)/AviSynth+"; /usr/local is what the macOS packages use.

@@ -221,6 +221,8 @@ The toolchain files, in ``avisynth-build-win\toolchains``: ``clang-macos-arm64.c
   ``libc++.dylib`` functions that only newer macOS versions have (e.g. ``std::__hash_memory``,
   libc++ 21), and such a call jumps to address 0. See
   `The typical error: the C++ library headers of the wrong platform`_.
+* ``-Wl,-dead_strip``: leaves out unused code, and is needed for exceptions on arm64. See
+  `Exceptions end in std::terminate: empty unwind entries`_.
 * ``llvm-ar``, ``llvm-ranlib``, ``llvm-strip`` of llvm-mingw.
 * Cache variables: ``AVS_LLVM_MINGW_ROOT``, ``AVS_MACOS_SDK``, ``AVS_MACOS_LD`` (the ``ld64.lld.exe``),
   ``AVS_MACOS_ARCH``, ``AVS_MACOS_MIN``.
@@ -418,6 +420,49 @@ too (``makedevil.ps1 -Clean``, ``makesoundtouch.bat``).
 * The check stage of ``make_release`` does both and stops the release.
 
 
+Exceptions end in std::terminate: empty unwind entries
+------------------------------------------------------
+
+**How it shows.** On Apple silicon a script error (``Assert(false, "x")`` in ``Eval``, a wrong parameter,
+a plugin's ``ThrowError``) aborts the host: "terminating due to uncaught exception of type AvisynthError",
+although the host has a ``catch (AvisynthError&)``, or even a ``catch (...)``. The x86_64 slice is not affected.
+The packages r5164, r5173 and r5193 had it.
+
+**Why.** An exception looks up every function on its way in the ``__unwind_info`` table of the library. On
+arm64 an object file without code (a source file that is empty for this platform, or has only data) still has
+an empty local symbol, ``ltmp0``. lld (seen with 23.1.4) writes a "no unwind info" entry (encoding 0) for it,
+at the address where the next object's first function starts. When such an entry hides the real one, the
+exception cannot pass that function. Which function it is depends on the link order: in r5193 it was
+``ExpRootBlock::Evaluate``, which every script evaluation goes through::
+
+    llvm-objdump --macho --arch=arm64 --unwind-info libavisynth.3.7.6.dylib
+
+    function offset=0x00150e64, encoding=0x00000000
+    function offset=0x00150e64, encoding=0x54000003      the right one
+    function offset=0x00150e64, encoding=0x00000000
+
+**The fix.** The toolchain file passes ``-Wl,-dead_strip``: the empty symbols are dropped, and their entries
+with them. The exported symbols are the same.
+
+Native builds on a Mac use Apple's linker, not lld, and had no such problem: the official 3.7.6 arm64 package
+catches the same errors. They need no extra option.
+
++------------------------------+--------------------------------+--------------------------------+
+| r5193, arm64                 | without ``-dead_strip``        | with ``-dead_strip``           |
++==============================+================================+================================+
+| core: unwind entries         | 3962, 6 empty, 1 address with  | 3666, 0 empty                  |
+|                              | a hidden function              |                                |
++------------------------------+--------------------------------+--------------------------------+
+| ImageSeq: unwind entries     | 3541, 5 empty, 3 addresses     | 3469, 0 empty                  |
++------------------------------+--------------------------------+--------------------------------+
+| core: file size              | 6.92 MB                        | 6.80 MB                        |
++------------------------------+--------------------------------+--------------------------------+
+
+**How to check without a Mac.** No address may have an empty entry next to another one. The check stage of
+``make_release`` does this and stops the release. An empty entry alone at its address is valid: assembly code
+without unwind info, e.g. libjpeg-turbo's NASM code in the x86_64 ImageSeq.
+
+
 Limits and notes
 ----------------
 
@@ -445,6 +490,9 @@ Segmentation fault on the Mac, ``EXC_BAD_ACCESS`` at address 0 in a libc++ funct
   Built with llvm-mingw's libc++ headers instead of the SDK's: the call goes to a ``libc++.dylib``
   function that this macOS version does not have. The toolchain file passes
   ``-stdlib++-isystem <SDK>/usr/include/c++/v1``. Rebuild the static dependencies too.
+
+"terminating due to uncaught exception of type AvisynthError" on Apple silicon, in a host that catches it
+  Linked without ``-Wl,-dead_strip``, see `Exceptions end in std::terminate: empty unwind entries`_.
 
 ``ld64.lld.exe`` does nothing, exit code 127
   A DLL is missing next to it (``libLLVM-23.dll``, ``libc++.dll``, ``libunwind.dll``).
