@@ -724,6 +724,12 @@ Build environment:
   <name>_macOS_10.15+_universal-filesonly.tar.xz (one architecture: _macOS_11.0+_arm64 / _macOS_10.15+_x86_64);
   installer: <name>_macOS_10.15+_universal.pkg; both in <name>-SHA256SUMS.txt. The Windows packs and
   installers are made only when Windows variants are built (a macOS-only run needs no Inno Setup).
+- macOS cross build: linked with -Wl,-dead_strip (toolchain file), so script errors can be caught by the host on Apple
+  silicon. Without it lld (23.1.4) writes empty unwind entries for arm64 object files without code; one of them hid
+  the entry of ExpRootBlock::Evaluate, and every script error ended in std::terminate ("terminating due to uncaught
+  exception of type AvisynthError"). Affects the arm64 half of the macOS packages r5164, r5173 and r5193, not the
+  official 3.7.6. make_release.bat stage check stops when an empty entry hides a function. Details:
+  contributing/cross_macos.rst.
 - New: make_release.bat -VcRedist both|redistonly|noredistonly (default both): every x86/x64 Windows installer
   also as <name>_no_vcredist<suffix>.exe, without the bundled VC++ redistributable (XP installer 33.3 -> 13.6 MB),
   with <name>-release-notes-vcredist.md: the runtime each one needs (Windows 10/11, Windows 7: 14.44, XP: 14.27 or
@@ -1224,6 +1230,16 @@ Bugfixes, bugs in normal use:
   constructor caused the same. 1080p YV12, BlankClip + three Subtitles: 3.7.5 0.27 ms, 3.7.6 0.79 ms,
   r5024 1.0 ms, now 0.44 ms per frame, 0.30 ms with the Subtitle optimization below (4:4:4 and Y8 were not
   affected: no chroma placement to read).
+  Regression since 3.7.6.
+- Fix: filters that ask for no frame cache (CACHE_DONT_CACHE_ME) and are MT_NICE_FILTER got one: Splice (+, ++),
+  SelectEvery, SelectEven, SelectOdd, SelectRangeEvery, Interleave, SeparateFields, SeparateRows, AssumeFPS,
+  AssumeParity and the other field based ones, AudioDub, KillAudio, BlankClip, and plugins that do the same. Since
+  CACHE_INFORM_NUM_THREADS (3.7.6) an MTGuard is made around MT_NICE_FILTER filters as well, and it answered the
+  question itself with 0. It passes every hint to such a filter now. MT_MULTI_INSTANCE and MT_SERIALIZED filters are
+  always cached, as before. The caches cost time and memory only in long chains, 1000 frames, 64x64:
+    900 clips joined with ++: 3.7.5 5 ms, 3.7.6 244 ms, now 13 ms (154 -> 92 MB)
+    300x AssumeFPS: 3.7.5 2 ms, 3.7.6 165 ms, now 8 ms; 300x SelectEvery(1,0): 2 ms, 155 ms, now 8 ms
+  Such chains need about half the stack, too. Same output; the cache test cases read the source about as often as before.
   Regression since 3.7.6.
 - Fix: near the SetMemoryMax limit (MC_NodAndExpandCache), a growing cache took one slot from the least recently
   used cache of the device, but read the size of itself instead of that cache (cache-> instead of old_cache->), and
